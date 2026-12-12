@@ -1,2 +1,5 @@
-def main() -> None:
-    print("Hello from ocr2md!")
+"""ocr2md: convert PDF and image files to Markdown via a local OCR server."""
+
+from .cli import main
+
+__all__ = ["main"]
