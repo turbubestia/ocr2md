@@ -7,6 +7,8 @@ an ``httpx2.MockTransport`` so no test needs a live llama.cpp server.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 from pathlib import Path
 from typing import Callable
@@ -14,6 +16,7 @@ from typing import Callable
 import httpx2
 import openai
 import pypdfium2
+from PIL import Image
 
 import ocr2md.ocr_client as ocr_client_module
 
@@ -41,7 +44,13 @@ def chat_completion(text: str) -> httpx2.Response:
 
 
 def install_mock_server(monkeypatch, handler: Handler) -> list[httpx2.Request]:
-    """Route OCRClient traffic through ``handler``; return captured requests."""
+    """Route OCRClient traffic through ``handler``; return captured requests.
+
+    Safe under concurrent conversions: the capture list only uses ``append``
+    (atomic), but ``handler`` runs in worker threads and must be thread-safe
+    on its own — route per-document behavior off the request content (see
+    :func:`image_dimensions`).
+    """
     captured: list[httpx2.Request] = []
 
     def transport_handler(request: httpx2.Request) -> httpx2.Response:
@@ -71,3 +80,31 @@ def make_pdf(path: Path, page_sizes: list[tuple[float, float]]) -> None:
         document.new_page(width, height)
     document.save(str(path))
     document.close()
+
+
+def image_dimensions(request: httpx2.Request) -> tuple[int, int]:
+    """Pixel size of the image carried by an OCR request.
+
+    Enables per-document routing in handlers during parallel runs: fixtures
+    with distinguishable sizes keep response/failure injection deterministic.
+    """
+    body = request_body(request)
+    url = body["messages"][0]["content"][0]["image_url"]["url"]
+    data = base64.b64decode(url.split(",", 1)[1])
+    with Image.open(io.BytesIO(data)) as image:
+        return image.size
+
+
+def make_pdf_corpus(
+    directory: Path,
+    stems: list[str],
+    page_size: tuple[float, float] = (612, 792),
+    pages: int = 1,
+) -> list[Path]:
+    """Create one PDF per stem in ``directory``; return the created paths."""
+    paths = []
+    for stem in stems:
+        path = directory / f"{stem}.pdf"
+        make_pdf(path, [page_size] * pages)
+        paths.append(path)
+    return paths

@@ -5,17 +5,25 @@ from __future__ import annotations
 import base64
 import io
 import re
+import threading
 
 import httpx2
 import pytest
 import pypdfium2
 from PIL import Image
 
-from conftest import chat_completion, install_mock_server, make_pdf, request_body
+from conftest import (
+    chat_completion,
+    image_dimensions,
+    install_mock_server,
+    make_pdf,
+    make_pdf_corpus,
+    request_body,
+)
 from ocr2md.cli import main
 from ocr2md.pdf_source import PdfSource, RasterError
 
-PROGRESS_PATTERN = re.compile(r"page \[[-#]+\] \d+/\d+")
+PROGRESS_PATTERN = re.compile(r".+ \[[-#]+\] \d+/\d+")
 
 
 def make_png(path, mode="RGB", size=(64, 64), color=(200, 30, 30)):
@@ -273,3 +281,237 @@ def test_zero_page_pdf_fails_without_output(tmp_path, capsys):
     assert run([pdf_path]) != 0
     assert "no pages" in capsys.readouterr().err
     assert not (tmp_path / "empty.md").exists()
+
+
+# --- M1/M2: -j flag and pattern mode --------------------------------------------------
+
+
+def test_jobs_below_one_is_rejected(capsys, tmp_path):
+    source = make_png(tmp_path / "scan.png")
+
+    exit_code = run(["-j", "0", source])
+
+    assert exit_code != 0
+    assert "jobs must be at least 1" in capsys.readouterr().err
+
+
+def test_jobs_non_integer_is_usage_error(capsys, tmp_path):
+    source = make_png(tmp_path / "scan.png")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["-j", "abc", str(source)])
+
+    assert exc_info.value.code != 0
+
+
+def test_pattern_converts_all_matches(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    make_pdf_corpus(tmp_path, ["doc-a", "doc-b", "doc-c"])
+
+    exit_code = run([str(tmp_path / "doc-*.pdf")])
+
+    assert exit_code == 0
+    for stem in ["doc-a", "doc-b", "doc-c"]:
+        assert (tmp_path / f"{stem}.md").read_text(encoding="utf-8") == "# Doc"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "summary:" not in captured.err  # clean run stays silent (M8)
+
+
+def test_pattern_matching_single_file_still_converts(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# One"))
+    make_pdf(tmp_path / "only.pdf", [(612, 792)])
+
+    exit_code = run([str(tmp_path / "only*.pdf")])
+
+    assert exit_code == 0
+    assert (tmp_path / "only.md").read_text(encoding="utf-8") == "# One"
+
+
+def test_pattern_with_directory_prefix_only_matches_that_directory(
+    monkeypatch, tmp_path, capsys
+):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Sub"))
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    make_pdf(sub / "doc-a.pdf", [(612, 792)])
+    make_pdf(tmp_path / "doc-b.pdf", [(612, 792)])  # must not match
+
+    exit_code = run([str(sub / "doc*.pdf")])
+
+    assert exit_code == 0
+    assert (sub / "doc-a.md").read_text(encoding="utf-8") == "# Sub"
+    assert not (tmp_path / "doc-b.md").exists()
+
+
+def test_pattern_ignores_unsupported_extensions(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    make_pdf(tmp_path / "doc-a.pdf", [(612, 792)])
+    (tmp_path / "notes.txt").write_text("ignored")
+
+    exit_code = run([str(tmp_path / "*")])
+
+    assert exit_code == 0
+    assert (tmp_path / "doc-a.md").exists()
+
+
+def test_zero_matches_is_error_without_output(tmp_path, capsys):
+    make_png(tmp_path / "scan.png")
+
+    exit_code = run([str(tmp_path / "nomatch*.pdf")])
+
+    assert exit_code != 0
+    assert "no files match pattern" in capsys.readouterr().err
+    assert not (tmp_path / "scan.md").exists()
+
+
+def test_jobs_flag_functional(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    for stem in ["doc-a", "doc-b", "doc-c", "doc-d"]:
+        make_png(tmp_path / f"{stem}.png")
+
+    exit_code = run(["-j", "2", str(tmp_path / "doc-*.png")])
+
+    assert exit_code == 0
+    for stem in ["doc-a", "doc-b", "doc-c", "doc-d"]:
+        assert (tmp_path / f"{stem}.md").exists()
+
+
+# --- M5: failure isolation -------------------------------------------------------------
+
+
+def test_one_document_fails_others_continue(monkeypatch, tmp_path, capsys):
+    # Distinguishable image sizes route responses per document deterministically.
+    make_png(tmp_path / "scan-a.png", size=(64, 64))
+    make_png(tmp_path / "scan-b.png", size=(32, 32))
+
+    def handler(request):
+        if image_dimensions(request) == (32, 32):
+            raise httpx2.ConnectError("Connection refused")
+        return chat_completion("# A")
+
+    install_mock_server(monkeypatch, handler)
+
+    exit_code = run([str(tmp_path / "scan-*.png")])
+
+    # The failed document is isolated; the healthy one completes (M5).
+    assert exit_code != 0
+    assert (tmp_path / "scan-a.md").read_text(encoding="utf-8") == "# A"
+    assert not (tmp_path / "scan-b.md").exists()  # output only created on success
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "scan-b.png" in captured.err
+    assert "http://127.0.0.1:8080" in captured.err
+
+
+def test_failed_pdf_keeps_partial_pages_while_sibling_completes(
+    monkeypatch, tmp_path, capsys
+):
+    make_pdf(tmp_path / "doc-a.pdf", [(612, 792)] * 3)  # fails at page 2
+    make_pdf(tmp_path / "doc-b.pdf", [(400, 300)] * 2)  # healthy
+
+    lock = threading.Lock()
+    calls_a = {"n": 0}
+
+    def handler(request):
+        _, height = image_dimensions(request)
+        if height > 1000:  # doc-a pages (612x792 pt render 1651 px tall)
+            with lock:
+                calls_a["n"] += 1
+                n = calls_a["n"]
+            if n == 2:
+                raise httpx2.ConnectError("Connection refused")
+            return chat_completion(f"# A{n}")
+        return chat_completion("# B")
+
+    install_mock_server(monkeypatch, handler)
+
+    exit_code = run([str(tmp_path / "doc-*.pdf")])
+
+    assert exit_code != 0
+    # The failed document keeps the page completed before the abort (M4/R6).
+    assert (tmp_path / "doc-a.md").read_text(encoding="utf-8") == "# A1"
+    assert (tmp_path / "doc-b.md").read_text(encoding="utf-8") == "# B\n\n---\n\n# B"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "doc-a.pdf" in captured.err
+    assert "http://127.0.0.1:8080" in captured.err
+
+
+def test_server_down_fails_every_document(monkeypatch, tmp_path, capsys):
+    def handler(request):
+        raise httpx2.ConnectError("Connection refused")
+
+    install_mock_server(monkeypatch, handler)
+    make_png(tmp_path / "scan-a.png")
+    make_png(tmp_path / "scan-b.png")
+
+    exit_code = run([str(tmp_path / "scan-*.png")])
+
+    assert exit_code != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    # Each document is recorded individually in the summary (M5).
+    assert "scan-a.png" in captured.err
+    assert "scan-b.png" in captured.err
+
+
+# --- M6/M8: unified display and end-of-run summary --------------------------------------
+
+
+def test_plain_single_file_uses_unified_display(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion(""))
+    source = make_png(tmp_path / "scan.png")
+
+    exit_code = run([source])
+
+    assert exit_code == 0  # empty response is a warning, not a failure (M9)
+    captured = capsys.readouterr()
+    assert re.search(r"scan \[[-#]+\] 1/1", captured.err)  # image = one page (M6)
+    assert "summary:" in captured.err  # deferred, not inline (M8)
+
+
+def test_pattern_labels_use_path_as_matched(tmp_path, monkeypatch, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion(""))
+    make_png(tmp_path / "doc-a.png")
+    monkeypatch.chdir(tmp_path)
+
+    exit_code = run(["doc-*.png"])
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert re.search(r"doc-a \[[-#]+\] 1/1", captured.err)
+    assert "summary:" in captured.err
+    assert "doc-a.png:" in captured.err  # relative path as matched, untruncated
+    assert "1 document(s): 0 ok, 1 partial, 0 failed; 1 warning(s)" in captured.err
+
+
+def test_clean_run_prints_no_summary(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) == 0
+
+    captured = capsys.readouterr()
+    assert "summary:" not in captured.err
+    assert captured.out == ""
+
+
+# --- M10: model contract under parallel load ---------------------------------------------
+
+
+def test_request_shape_holds_under_parallel_load(monkeypatch, tmp_path, capsys):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    make_pdf_corpus(tmp_path, ["doc-a", "doc-b"], pages=2)
+
+    exit_code = run([str(tmp_path / "doc-*.pdf")])
+
+    assert exit_code == 0
+    assert len(captured) == 4  # 2 documents x 2 pages
+    for request in captured:
+        assert str(request.url).startswith("http://127.0.0.1:8080")
+        body = request_body(request)
+        assert body["model"] == "LightOnOCR-3-0.8B"
+        assert (
+            [part["type"] for part in body["messages"][0]["content"]] == ["image_url"]
+        )

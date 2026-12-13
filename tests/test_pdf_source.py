@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import threading
+import time
 
 import pypdfium2
 import pytest
@@ -107,3 +109,97 @@ def test_normalize_keeps_opaque_images():
 def test_normalize_rejects_garbage():
     with pytest.raises(ImageError):
         normalize_image_to_png(b"this is not an image")
+
+
+def test_render_page_never_overlaps_across_threads(tmp_path, monkeypatch):
+    # pdfium is not thread-safe: concurrent native calls kill the process with
+    # an access violation. The module lock must serialize rasterization, so the
+    # native call is never entered by two threads at once. (The crash itself
+    # cannot be asserted in-process — it kills the test runner — so the tests
+    # assert the invariant that prevents it.)
+    paths = []
+    for index in range(4):
+        path = tmp_path / f"doc-{index}.pdf"
+        make_pdf(path, [(612, 792)])
+        paths.append(path)
+
+    state = {"active": 0, "peak": 0}
+    state_lock = threading.Lock()
+    real_render = pypdfium2.PdfPage.render
+
+    def counting_render(self, *args, **kwargs):
+        with state_lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            time.sleep(0.02)  # hold the section open so overlap is observable
+            return real_render(self, *args, **kwargs)
+        finally:
+            with state_lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(pypdfium2.PdfPage, "render", counting_render)
+
+    failures = []
+
+    def convert(path):
+        try:
+            source = PdfSource(path)
+            try:
+                source.render_page(0)
+            finally:
+                source.close()
+        except Exception as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=convert, args=(path,)) for path in paths]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert failures == []
+    assert state["peak"] == 1
+
+
+def test_normalize_image_never_overlaps_across_threads(monkeypatch):
+    # Pillow's lazy plugin init (preinit) shares unsynchronized global state;
+    # native image work must be serialized the same way as pdfium raster work.
+    source = Image.new("RGB", (8, 8), (10, 20, 30))
+    buffer = io.BytesIO()
+    source.save(buffer, format="PNG")
+    data = buffer.getvalue()
+
+    state = {"active": 0, "peak": 0}
+    state_lock = threading.Lock()
+    real_save = Image.Image.save
+
+    def counting_save(self, *args, **kwargs):
+        with state_lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            time.sleep(0.02)
+            return real_save(self, *args, **kwargs)
+        finally:
+            with state_lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(Image.Image, "save", counting_save)
+
+    failures = []
+
+    def normalize():
+        try:
+            normalize_image_to_png(data)
+        except Exception as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=normalize) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert failures == []
+    assert state["peak"] == 1

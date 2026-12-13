@@ -4,12 +4,18 @@ Rendering targets 150 DPI with a 4-megapixel cap per page image; oversized
 renders are downscaled to fit. Per-page rasterization failures raise
 ``RasterError`` (recoverable: the caller warns and skips), while document-level
 problems raise ``PdfSourceError`` (fatal: encrypted, zero pages, unreadable).
+
+Thread safety: pdfium and Pillow's lazy plugin initialization are not
+thread-safe — concurrent native calls corrupt memory and kill the process with
+no Python traceback — so ``_NATIVE_LOCK`` serializes every native raster
+operation. OCR requests (pure Python) stay parallel.
 """
 
 from __future__ import annotations
 
 import io
 import math
+import threading
 from pathlib import Path
 
 import pypdfium2 as pdfium
@@ -22,6 +28,13 @@ _POINTS_PER_INCH = 72.0
 # pdfium load-error codes for encrypted / unsupported-security documents.
 _ERR_PASSWORD = 4
 _ERR_SECURITY = 5
+
+# Process-wide serialization of native raster work: two threads inside pdfium
+# (or inside Pillow's unsynchronized lazy plugin init) corrupt memory and the
+# process dies with an access violation. The public entry points below hold
+# this lock; internal helpers (_render_within_cap, _fit_within_cap,
+# _composite_on_white) run under the caller's lock.
+_NATIVE_LOCK = threading.RLock()
 
 
 class PdfSourceError(RuntimeError):
@@ -42,16 +55,17 @@ def normalize_image_to_png(data: bytes) -> bytes:
     Alpha channels are composited onto white so the model always receives an
     opaque RGB image (edge case: PNG with alpha).
     """
-    try:
-        with Image.open(io.BytesIO(data)) as image:
-            rgb = _composite_on_white(image)
-            buffer = io.BytesIO()
-            rgb.save(buffer, format="PNG")
-            return buffer.getvalue()
-    except UnidentifiedImageError as exc:
-        raise ImageError(f"unrecognized image data: {exc}") from exc
-    except OSError as exc:
-        raise ImageError(f"cannot decode image: {exc}") from exc
+    with _NATIVE_LOCK:
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                rgb = _composite_on_white(image)
+                buffer = io.BytesIO()
+                rgb.save(buffer, format="PNG")
+                return buffer.getvalue()
+        except UnidentifiedImageError as exc:
+            raise ImageError(f"unrecognized image data: {exc}") from exc
+        except OSError as exc:
+            raise ImageError(f"cannot decode image: {exc}") from exc
 
 
 def _composite_on_white(image: Image.Image) -> Image.Image:
@@ -82,11 +96,12 @@ class PdfSource:
     """Opens a PDF and renders its pages to RGB PNG rasters (R5)."""
 
     def __init__(self, path: Path) -> None:
-        try:
-            self._document = pdfium.PdfDocument(str(path))
-        except pdfium.PdfiumError as exc:
-            raise _open_error(exc) from exc
-        self._page_count = len(self._document)
+        with _NATIVE_LOCK:
+            try:
+                self._document = pdfium.PdfDocument(str(path))
+            except pdfium.PdfiumError as exc:
+                raise _open_error(exc) from exc
+            self._page_count = len(self._document)
 
     @property
     def page_count(self) -> int:
@@ -97,26 +112,28 @@ class PdfSource:
 
         Raises :class:`RasterError` on failure — recoverable per page (R7).
         """
-        try:
-            page = self._document[index]
+        with _NATIVE_LOCK:
             try:
-                bitmap = self._render_within_cap(page)
+                page = self._document[index]
                 try:
-                    image = bitmap.to_pil()
+                    bitmap = self._render_within_cap(page)
+                    try:
+                        image = bitmap.to_pil()
+                    finally:
+                        bitmap.close()
                 finally:
-                    bitmap.close()
-            finally:
-                page.close()
-        except pdfium.PdfiumError as exc:
-            raise RasterError(f"page {index + 1}: {exc}") from exc
+                    page.close()
+            except pdfium.PdfiumError as exc:
+                raise RasterError(f"page {index + 1}: {exc}") from exc
 
-        image = _fit_within_cap(image)
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        return buffer.getvalue()
+            image = _fit_within_cap(image)
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
 
     def close(self) -> None:
-        self._document.close()
+        with _NATIVE_LOCK:
+            self._document.close()
 
     def _render_within_cap(self, page: pdfium.PdfPage) -> pdfium.PdfBitmap:
         # Compute the scale from the page size in points *before* rendering so

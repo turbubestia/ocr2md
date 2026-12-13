@@ -1,6 +1,8 @@
-"""CLI entry point: single-file PDF/image to Markdown conversion (R1, R2, R9).
+"""CLI entry point: PDF/image to Markdown conversion for a single file or a
+wildcard pattern (M1-M9).
 
-All error and warning messages go to stderr; stdout stays clean (R1, R8).
+Conversion never prints: warnings and failures are deferred to the end-of-run
+summary (M8). All diagnostics go to stderr; stdout stays clean.
 """
 
 from __future__ import annotations
@@ -10,13 +12,27 @@ import sys
 from importlib.metadata import version as package_version
 from pathlib import Path
 
+from .display import DisplayCoordinator
+from .dispatch import run_documents
+from .expand import (
+    IMAGE_EXTENSIONS,
+    PDF_EXTENSION,
+    SUPPORTED_EXTENSIONS,
+    expand_candidates,
+    is_pattern,
+)
 from .markdown_output import MarkdownOutput, derive_output_path
 from .ocr_client import OCRClient, OCRAbortError, PageStatus
-from .pdf_source import ImageError, PdfSource, PdfSourceError, RasterError, normalize_image_to_png
-from .progress import ProgressBar, warn
+from .pdf_source import (
+    ImageError,
+    PdfSource,
+    PdfSourceError,
+    RasterError,
+    normalize_image_to_png,
+)
+from .report import DocumentOutcome, DocumentStatus, exit_code_for, render_summary
 
-IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
-PDF_EXTENSION = ".pdf"
+DEFAULT_JOBS = 4
 
 
 def _fail(message: str) -> None:
@@ -26,64 +42,136 @@ def _fail(message: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ocr2md",
-        description="Convert a PDF or image file to Markdown using a local OCR server.",
+        description="Convert PDF and image files to Markdown using a local OCR server.",
     )
     parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {package_version('ocr2md')}",
     )
-    parser.add_argument("file", type=Path, help="PDF or image file to convert")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=DEFAULT_JOBS,
+        metavar="N",
+        help="maximum number of documents converted concurrently (default: %(default)s)",
+    )
+    parser.add_argument(
+        "file",
+        help="PDF or image file, or a wildcard pattern such as doc-pages*.pdf",
+    )
     args = parser.parse_args(argv)
 
-    path: Path = args.file
-    if not path.exists():
-        _fail(f"file not found: {path}")
-        return 1
-    if not path.is_file():
-        _fail(f"not a file: {path}")
+    if args.jobs < 1:
+        _fail("jobs must be at least 1")
         return 1
 
+    # Pattern mode activates only when wildcard characters are present (M1);
+    # plain paths keep the unchanged single-file validation and error messages.
+    argument: str = args.file
+    if is_pattern(argument):
+        candidates = expand_candidates(argument)
+        if not candidates:
+            _fail(f"no files match pattern: {argument}")
+            return 1
+    else:
+        path = Path(argument)
+        if not path.exists():
+            _fail(f"file not found: {path}")
+            return 1
+        if not path.is_file():
+            _fail(f"not a file: {path}")
+            return 1
+        suffix = path.suffix.lower()
+        if suffix not in SUPPORTED_EXTENSIONS:
+            _fail(f"unsupported file type: {suffix or '(no extension)'}")
+            return 1
+        candidates = [path]
+
+    display = DisplayCoordinator()
+    client = OCRClient()
+    try:
+        outcomes = run_documents(
+            candidates,
+            lambda path: _convert_document(path, client, display),
+            args.jobs,
+        )
+    finally:
+        display.finish_run()
+
+    summary = render_summary(outcomes)
+    if summary is not None:
+        print(summary, file=sys.stderr)
+    return exit_code_for(outcomes)
+
+
+def _convert_document(
+    path: Path, client: OCRClient, display: DisplayCoordinator
+) -> DocumentOutcome:
+    """Convert one document; never prints, returns the outcome (M5, M8)."""
     suffix = path.suffix.lower()
-    if suffix in IMAGE_EXTENSIONS:
-        return _convert_image(path, OCRClient())
     if suffix == PDF_EXTENSION:
-        return _convert_pdf(path, OCRClient())
-    _fail(f"unsupported file type: {suffix or '(no extension)'}")
-    return 1
+        return _convert_pdf(path, client, display)
+    if suffix in IMAGE_EXTENSIONS:
+        return _convert_image(path, client, display)
+    # Unreachable through the CLI (plain paths validate, patterns filter),
+    # but the isolation guarantee stays total.
+    return DocumentOutcome(
+        label=str(path),
+        status=DocumentStatus.FAILED,
+        failure=f"unsupported file type: {suffix or '(no extension)'}",
+    )
 
 
-def _convert_image(path: Path, client: OCRClient) -> int:
+def _convert_image(
+    path: Path, client: OCRClient, display: DisplayCoordinator
+) -> DocumentOutcome:
+    label = str(path)
     try:
         raster = normalize_image_to_png(path.read_bytes())
     except (ImageError, OSError) as exc:
-        _fail(str(exc))
-        return 1
+        return DocumentOutcome(label=label, status=DocumentStatus.FAILED, failure=str(exc))
 
+    # An image counts as a single page (M6). The output file is only created
+    # once the OCR outcome is known, so a fatal failure leaves any pre-existing
+    # output file untouched (kickoff R6 semantics, per document).
+    display.start(path, 1)
     try:
-        result = client.ocr_image(page=path.name, image_png=raster)
-    except OCRAbortError as exc:
-        _fail(str(exc))
-        return 1
+        try:
+            result = client.ocr_image(page=path.name, image_png=raster)
+        except OCRAbortError as exc:
+            return DocumentOutcome(
+                label=label, status=DocumentStatus.FAILED, failure=str(exc)
+            )
 
-    # The output is only created once the OCR outcome is known, so a fatal
-    # failure leaves any pre-existing output file untouched.
-    with MarkdownOutput(derive_output_path(path)) as output:
-        if result.status is PageStatus.EMPTY:
-            warn(f"empty OCR response for {path.name}")
-        output.append_page(result.text)
-    return 0
+        warnings: list[str] = []
+        with MarkdownOutput(derive_output_path(path)) as output:
+            if result.status is PageStatus.EMPTY:
+                warnings.append(f"empty OCR response for {path.name}")
+            output.append_page(result.text)
+        display.tick(path)
+        status = DocumentStatus.PARTIAL if warnings else DocumentStatus.OK
+        return DocumentOutcome(label=label, status=status, warnings=tuple(warnings))
+    finally:
+        display.finish(path)
 
 
-def _convert_pdf(path: Path, client: OCRClient) -> int:
+def _convert_pdf(
+    path: Path, client: OCRClient, display: DisplayCoordinator
+) -> DocumentOutcome:
+    label = str(path)
     try:
         source = PdfSource(path)
     except PdfSourceError as exc:
-        _fail(str(exc))
-        return 1
+        # Open failure (corrupt, encrypted, zero-page): the document fails
+        # before any output file is touched (M4).
+        return DocumentOutcome(label=label, status=DocumentStatus.FAILED, failure=str(exc))
 
     output_path = derive_output_path(path)
-    bar = ProgressBar(source.page_count)
+    warnings: list[str] = []
+    failure: str | None = None
+    display.start(path, source.page_count)
     try:
         with MarkdownOutput(output_path) as output:
             for index in range(source.page_count):
@@ -91,22 +179,35 @@ def _convert_pdf(path: Path, client: OCRClient) -> int:
                 try:
                     raster = source.render_page(index)
                 except RasterError as exc:
-                    bar.warn(f"page {page_no}: rasterization failed, skipping ({exc})")
-                    bar.update(page_no)
+                    warnings.append(
+                        f"page {page_no}: rasterization failed, skipping ({exc})"
+                    )
+                    display.tick(path)
                     continue
 
                 try:
                     result = client.ocr_image(page=str(page_no), image_png=raster)
                 except OCRAbortError as exc:
-                    _fail(str(exc))
-                    # Pages already appended stay on disk (R6); abort the run.
-                    return 1
+                    # Document-level abort: pages already appended stay on disk
+                    # (kickoff R6, per document); the rest of the run continues
+                    # (M5).
+                    failure = str(exc)
+                    break
 
                 if result.status is PageStatus.EMPTY:
-                    bar.warn(f"page {page_no}: empty OCR response")
+                    warnings.append(f"page {page_no}: empty OCR response")
                 output.append_page(result.text)
-                bar.update(page_no)
+                display.tick(path)
     finally:
         source.close()
-        bar.finish()
-    return 0
+        display.finish(path)
+
+    if failure is not None:
+        return DocumentOutcome(
+            label=label,
+            status=DocumentStatus.FAILED,
+            failure=failure,
+            warnings=tuple(warnings),
+        )
+    status = DocumentStatus.PARTIAL if warnings else DocumentStatus.OK
+    return DocumentOutcome(label=label, status=status, warnings=tuple(warnings))
