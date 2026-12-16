@@ -8,9 +8,32 @@ from ocr2md.markdown_output import MarkdownOutput, derive_output_path
 
 
 def test_output_path_derivation():
-    assert derive_output_path(Path("dir/scan.png")) == Path("dir/scan.md")
-    assert derive_output_path(Path("report.PDF")) == Path("report.md")
-    assert derive_output_path(Path("a.b.jpeg")) == Path("a.b.md")
+    assert derive_output_path(Path("dir/scan.png")) == Path("dir/scan - ocr.md")
+    assert derive_output_path(Path("report.PDF")) == Path("report - ocr.md")
+    assert derive_output_path(Path("a.b.jpeg")) == Path("a.b - ocr.md")
+
+
+def test_front_matter_is_written_before_first_page(tmp_path):
+    from datetime import datetime
+
+    from ocr2md.markdown_output import render_front_matter
+
+    output_path = tmp_path / "doc - ocr.md"
+    front_matter = render_front_matter(
+        "doc.pdf", "LightOnOCR-3-0.8B", datetime(2026, 12, 12, 21, 30, 0)
+    )
+
+    with MarkdownOutput(output_path, front_matter) as writer:
+        writer.append_page("# One")
+
+    assert output_path.read_text(encoding="utf-8") == (
+        "---\n"
+        "source: doc.pdf\n"
+        "model: LightOnOCR-3-0.8B\n"
+        "converted: 2026-12-12T21:30:00\n"
+        "---\n\n"
+        "# One"
+    )
 
 
 def test_run_start_truncates_pre_existing_output(tmp_path):

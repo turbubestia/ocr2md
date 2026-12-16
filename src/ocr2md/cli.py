@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime
 from importlib.metadata import version as package_version
 from pathlib import Path
 
@@ -21,8 +22,8 @@ from .expand import (
     expand_candidates,
     is_pattern,
 )
-from .markdown_output import MarkdownOutput, derive_output_path
-from .ocr_client import OCRClient, OCRAbortError, PageStatus
+from .markdown_output import MarkdownOutput, derive_output_path, render_front_matter
+from .ocr_client import MODEL_ID, OCRClient, OCRAbortError, PageStatus
 from .pdf_source import (
     ImageError,
     PdfSource,
@@ -146,7 +147,8 @@ def _convert_image(
             )
 
         warnings: list[str] = []
-        with MarkdownOutput(derive_output_path(path)) as output:
+        front_matter = render_front_matter(path.name, MODEL_ID, datetime.now())
+        with MarkdownOutput(derive_output_path(path), front_matter) as output:
             if result.status is PageStatus.EMPTY:
                 warnings.append(f"empty OCR response for {path.name}")
             output.append_page(result.text)
@@ -172,8 +174,9 @@ def _convert_pdf(
     warnings: list[str] = []
     failure: str | None = None
     display.start(path, source.page_count)
+    front_matter = render_front_matter(path.name, MODEL_ID, datetime.now())
     try:
-        with MarkdownOutput(output_path) as output:
+        with MarkdownOutput(output_path, front_matter) as output:
             for index in range(source.page_count):
                 page_no = index + 1
                 try:

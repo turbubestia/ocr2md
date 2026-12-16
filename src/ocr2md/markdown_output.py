@@ -9,23 +9,38 @@ disk if a later page aborts the run.
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 
 PAGE_SEPARATOR = "\n\n---\n\n"
+OUTPUT_SUFFIX = " - ocr.md"
 
 
 def derive_output_path(input_path: Path) -> Path:
-    """Same folder, same base name, ``.md`` extension (R3)."""
-    return input_path.with_suffix(".md")
+    """Same folder, same base name, `` - ocr.md`` suffix (R3)."""
+    return input_path.with_name(input_path.stem + OUTPUT_SUFFIX)
+
+
+def render_front_matter(source_name: str, model: str, converted_at: datetime) -> str:
+    """YAML front matter recording the source file name, model, and time."""
+    return (
+        "---\n"
+        f"source: {source_name}\n"
+        f"model: {model}\n"
+        f"converted: {converted_at.isoformat(timespec='seconds')}\n"
+        "---\n\n"
+    )
 
 
 class MarkdownOutput:
     """Incrementally-written Markdown output for one conversion run."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, front_matter: str = "") -> None:
         self._path = path
         # Opening in "w" truncates any pre-existing output unconditionally (R6).
         self._handle = path.open("w", encoding="utf-8", newline="\n")
+        if front_matter:
+            self._handle.write(front_matter)
         self._pages_written = 0
 
     @property

@@ -91,7 +91,9 @@ def test_image_extensions_case_insensitive(monkeypatch, tmp_path, name):
     source = make_png(tmp_path / name)
 
     assert run([source]) == 0
-    assert (tmp_path / (source.stem + ".md")).read_text(encoding="utf-8") == "# Image"
+    assert (tmp_path / (source.stem + " - ocr.md")).read_text(
+        encoding="utf-8"
+    ).endswith("# Image")
 
 
 def test_pdf_extension_case_insensitive(monkeypatch, tmp_path):
@@ -100,7 +102,7 @@ def test_pdf_extension_case_insensitive(monkeypatch, tmp_path):
     make_pdf(pdf_path, [(612, 792)])
 
     assert run([pdf_path]) == 0
-    assert (tmp_path / "DOC.md").read_text(encoding="utf-8") == "# Pdf"
+    assert (tmp_path / "DOC - ocr.md").read_text(encoding="utf-8").endswith("# Pdf")
 
 
 # --- R3: output location and overwrite --------------------------------------------
@@ -111,11 +113,11 @@ def test_output_is_written_beside_input_and_overwrites(monkeypatch, tmp_path):
     nested = tmp_path / "sub"
     nested.mkdir()
     source = make_png(nested / "scan.png")
-    output = nested / "scan.md"
+    output = nested / "scan - ocr.md"
     output.write_text("STALE", encoding="utf-8")
 
     assert run([source]) == 0
-    assert output.read_text(encoding="utf-8") == "# Fresh"
+    assert output.read_text(encoding="utf-8").endswith("# Fresh")
 
 
 # --- R4: image conversion ---------------------------------------------------------
@@ -140,9 +142,9 @@ def test_image_empty_response_warns_but_succeeds_with_empty_md(monkeypatch, tmp_
 
     assert run([source]) == 0
 
-    output = tmp_path / "scan.md"
+    output = tmp_path / "scan - ocr.md"
     assert output.exists()
-    assert output.read_text(encoding="utf-8") == ""
+    assert output.read_text(encoding="utf-8").endswith("---\n\n")
     captured = capsys.readouterr()
     assert "warning" in captured.err
     assert captured.out == ""
@@ -189,8 +191,13 @@ def test_pdf_converts_pages_in_order_with_separators_and_progress(monkeypatch, t
 
     assert run([pdf_path]) == 0
 
-    output = tmp_path / "doc.md"
-    assert output.read_text(encoding="utf-8") == "# One\n\n---\n\n# Two\n\n---\n\n# Three"
+    output = tmp_path / "doc - ocr.md"
+    content = output.read_text(encoding="utf-8")
+    assert content.endswith("# One\n\n---\n\n# Two\n\n---\n\n# Three")
+    assert content.startswith("---\n")
+    assert "source: doc.pdf" in content
+    assert "model: LightOnOCR-3-0.8B" in content
+    assert "converted: " in content
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -214,7 +221,7 @@ def test_pdf_mid_run_api_error_aborts_but_keeps_completed_pages(monkeypatch, tmp
     assert run([pdf_path]) != 0
 
     # Page 1 survived the abort; page 3 was never requested (R6, R7).
-    assert (tmp_path / "doc.md").read_text(encoding="utf-8") == "# One"
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith("# One")
     assert call_count["n"] == 2
     assert "http://127.0.0.1:8080" in capsys.readouterr().err
 
@@ -236,7 +243,9 @@ def test_pdf_raster_failure_warns_skips_and_continues(monkeypatch, tmp_path, cap
 
     assert run([pdf_path]) == 0
 
-    assert (tmp_path / "doc.md").read_text(encoding="utf-8") == "# One\n\n---\n\n# Three"
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
+        "# One\n\n---\n\n# Three"
+    )
     captured = capsys.readouterr()
     assert "page 2" in captured.err
     assert "rasterization failed" in captured.err
@@ -251,7 +260,9 @@ def test_pdf_empty_page_response_warns_and_continues(monkeypatch, tmp_path, caps
 
     assert run([pdf_path]) == 0
 
-    assert (tmp_path / "doc.md").read_text(encoding="utf-8") == "# One\n\n---\n\n\n\n---\n\n# Three"
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
+        "# One\n\n---\n\n\n\n---\n\n# Three"
+    )
     assert "page 2" in capsys.readouterr().err
 
 
@@ -271,7 +282,7 @@ def test_encrypted_pdf_fails_without_output(monkeypatch, tmp_path, capsys):
 
     assert run([pdf_path]) != 0
     assert "encrypted" in capsys.readouterr().err
-    assert not (tmp_path / "locked.md").exists()
+    assert not (tmp_path / "locked - ocr.md").exists()
 
 
 def test_zero_page_pdf_fails_without_output(tmp_path, capsys):
@@ -280,7 +291,7 @@ def test_zero_page_pdf_fails_without_output(tmp_path, capsys):
 
     assert run([pdf_path]) != 0
     assert "no pages" in capsys.readouterr().err
-    assert not (tmp_path / "empty.md").exists()
+    assert not (tmp_path / "empty - ocr.md").exists()
 
 
 # --- M1/M2: -j flag and pattern mode --------------------------------------------------
@@ -312,7 +323,9 @@ def test_pattern_converts_all_matches(monkeypatch, tmp_path, capsys):
 
     assert exit_code == 0
     for stem in ["doc-a", "doc-b", "doc-c"]:
-        assert (tmp_path / f"{stem}.md").read_text(encoding="utf-8") == "# Doc"
+        assert (tmp_path / f"{stem} - ocr.md").read_text(
+            encoding="utf-8"
+        ).endswith("# Doc")
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "summary:" not in captured.err  # clean run stays silent (M8)
@@ -325,7 +338,7 @@ def test_pattern_matching_single_file_still_converts(monkeypatch, tmp_path, caps
     exit_code = run([str(tmp_path / "only*.pdf")])
 
     assert exit_code == 0
-    assert (tmp_path / "only.md").read_text(encoding="utf-8") == "# One"
+    assert (tmp_path / "only - ocr.md").read_text(encoding="utf-8").endswith("# One")
 
 
 def test_pattern_with_directory_prefix_only_matches_that_directory(
@@ -340,8 +353,8 @@ def test_pattern_with_directory_prefix_only_matches_that_directory(
     exit_code = run([str(sub / "doc*.pdf")])
 
     assert exit_code == 0
-    assert (sub / "doc-a.md").read_text(encoding="utf-8") == "# Sub"
-    assert not (tmp_path / "doc-b.md").exists()
+    assert (sub / "doc-a - ocr.md").read_text(encoding="utf-8").endswith("# Sub")
+    assert not (tmp_path / "doc-b - ocr.md").exists()
 
 
 def test_pattern_ignores_unsupported_extensions(monkeypatch, tmp_path, capsys):
@@ -352,7 +365,7 @@ def test_pattern_ignores_unsupported_extensions(monkeypatch, tmp_path, capsys):
     exit_code = run([str(tmp_path / "*")])
 
     assert exit_code == 0
-    assert (tmp_path / "doc-a.md").exists()
+    assert (tmp_path / "doc-a - ocr.md").exists()
 
 
 def test_zero_matches_is_error_without_output(tmp_path, capsys):
@@ -362,7 +375,7 @@ def test_zero_matches_is_error_without_output(tmp_path, capsys):
 
     assert exit_code != 0
     assert "no files match pattern" in capsys.readouterr().err
-    assert not (tmp_path / "scan.md").exists()
+    assert not (tmp_path / "scan - ocr.md").exists()
 
 
 def test_jobs_flag_functional(monkeypatch, tmp_path, capsys):
@@ -374,7 +387,7 @@ def test_jobs_flag_functional(monkeypatch, tmp_path, capsys):
 
     assert exit_code == 0
     for stem in ["doc-a", "doc-b", "doc-c", "doc-d"]:
-        assert (tmp_path / f"{stem}.md").exists()
+        assert (tmp_path / f"{stem} - ocr.md").exists()
 
 
 # --- M5: failure isolation -------------------------------------------------------------
@@ -396,8 +409,8 @@ def test_one_document_fails_others_continue(monkeypatch, tmp_path, capsys):
 
     # The failed document is isolated; the healthy one completes (M5).
     assert exit_code != 0
-    assert (tmp_path / "scan-a.md").read_text(encoding="utf-8") == "# A"
-    assert not (tmp_path / "scan-b.md").exists()  # output only created on success
+    assert (tmp_path / "scan-a - ocr.md").read_text(encoding="utf-8").endswith("# A")
+    assert not (tmp_path / "scan-b - ocr.md").exists()  # output only created on success
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "scan-b.png" in captured.err
@@ -430,8 +443,10 @@ def test_failed_pdf_keeps_partial_pages_while_sibling_completes(
 
     assert exit_code != 0
     # The failed document keeps the page completed before the abort (M4/R6).
-    assert (tmp_path / "doc-a.md").read_text(encoding="utf-8") == "# A1"
-    assert (tmp_path / "doc-b.md").read_text(encoding="utf-8") == "# B\n\n---\n\n# B"
+    assert (tmp_path / "doc-a - ocr.md").read_text(encoding="utf-8").endswith("# A1")
+    assert (tmp_path / "doc-b - ocr.md").read_text(encoding="utf-8").endswith(
+        "# B\n\n---\n\n# B"
+    )
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "doc-a.pdf" in captured.err
