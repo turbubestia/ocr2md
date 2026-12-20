@@ -1,5 +1,5 @@
 """CLI entry point: PDF/image to Markdown conversion for a single file or a
-wildcard pattern (M1-M9).
+wildcard pattern (M1-M9), with an optional --pages selection for a single PDF.
 
 Conversion never prints: warnings and failures are deferred to the end-of-run
 summary (M8). All diagnostics go to stderr; stdout stays clean.
@@ -24,6 +24,7 @@ from .expand import (
 )
 from .markdown_output import MarkdownOutput, derive_output_path, render_front_matter
 from .ocr_client import MODEL_ID, OCRClient, OCRAbortError, PageStatus
+from .page_selection import PageSelection, PageSelectionError, parse_page_selection
 from .pdf_source import (
     ImageError,
     PdfSource,
@@ -59,6 +60,15 @@ def main(argv: list[str] | None = None) -> int:
         help="maximum number of documents converted concurrently (default: %(default)s)",
     )
     parser.add_argument(
+        "--pages",
+        metavar="SPEC",
+        default=None,
+        help=(
+            "convert only the given pages of a single PDF, as a comma-separated "
+            "list of page numbers and ranges, e.g. '1,2,3,7-10,15'"
+        ),
+    )
+    parser.add_argument(
         "file",
         help="PDF or image file, or a wildcard pattern such as doc-pages*.pdf",
     )
@@ -67,6 +77,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.jobs < 1:
         _fail("jobs must be at least 1")
         return 1
+
+    page_selection: PageSelection | None = None
+    if args.pages is not None:
+        try:
+            page_selection = parse_page_selection(args.pages)
+        except PageSelectionError as exc:
+            _fail(str(exc))
+            return 1
 
     # Pattern mode activates only when wildcard characters are present (M1);
     # plain paths keep the unchanged single-file validation and error messages.
@@ -90,12 +108,35 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         candidates = [path]
 
+    if page_selection is not None:
+        # --pages only makes sense for a single PDF: a pattern discovering
+        # exactly one PDF is fine, anything else is rejected before dispatch.
+        if len(candidates) != 1 or candidates[0].suffix.lower() != PDF_EXTENSION:
+            _fail("--pages only applies to a single PDF file")
+            return 1
+        # Bounds are checked before dispatch so an out-of-range page aborts
+        # the whole run (decision 1) instead of becoming a per-document
+        # failure inside the isolation model. The document is opened solely
+        # to learn its page count; _convert_pdf re-opens it as usual.
+        try:
+            source = PdfSource(candidates[0])
+        except PdfSourceError as exc:
+            _fail(str(exc))
+            return 1
+        try:
+            page_selection.resolve(source.page_count)
+        except PageSelectionError as exc:
+            _fail(str(exc))
+            return 1
+        finally:
+            source.close()
+
     display = DisplayCoordinator()
     client = OCRClient()
     try:
         outcomes = run_documents(
             candidates,
-            lambda path: _convert_document(path, client, display),
+            lambda path: _convert_document(path, client, display, page_selection),
             args.jobs,
         )
     finally:
@@ -108,12 +149,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _convert_document(
-    path: Path, client: OCRClient, display: DisplayCoordinator
+    path: Path,
+    client: OCRClient,
+    display: DisplayCoordinator,
+    page_selection: PageSelection | None = None,
 ) -> DocumentOutcome:
     """Convert one document; never prints, returns the outcome (M5, M8)."""
     suffix = path.suffix.lower()
     if suffix == PDF_EXTENSION:
-        return _convert_pdf(path, client, display)
+        return _convert_pdf(path, client, display, page_selection)
     if suffix in IMAGE_EXTENSIONS:
         return _convert_image(path, client, display)
     # Unreachable through the CLI (plain paths validate, patterns filter),
@@ -160,7 +204,10 @@ def _convert_image(
 
 
 def _convert_pdf(
-    path: Path, client: OCRClient, display: DisplayCoordinator
+    path: Path,
+    client: OCRClient,
+    display: DisplayCoordinator,
+    page_selection: PageSelection | None = None,
 ) -> DocumentOutcome:
     label = str(path)
     try:
@@ -170,15 +217,27 @@ def _convert_pdf(
         # before any output file is touched (M4).
         return DocumentOutcome(label=label, status=DocumentStatus.FAILED, failure=str(exc))
 
+    # Bounds were already validated pre-flight; resolve again here so the
+    # iteration list is derived from the freshly opened document.
+    selected = (
+        tuple(range(1, source.page_count + 1))
+        if page_selection is None
+        else page_selection.resolve(source.page_count)
+    )
     output_path = derive_output_path(path)
     warnings: list[str] = []
     failure: str | None = None
-    display.start(path, source.page_count)
-    front_matter = render_front_matter(path.name, MODEL_ID, datetime.now())
+    display.start(path, len(selected))
+    front_matter = render_front_matter(
+        path.name,
+        MODEL_ID,
+        datetime.now(),
+        pages=page_selection.to_spec() if page_selection is not None else None,
+    )
     try:
         with MarkdownOutput(output_path, front_matter) as output:
-            for index in range(source.page_count):
-                page_no = index + 1
+            for page_no in selected:
+                index = page_no - 1
                 try:
                     raster = source.render_page(index)
                 except RasterError as exc:

@@ -294,6 +294,136 @@ def test_zero_page_pdf_fails_without_output(tmp_path, capsys):
     assert not (tmp_path / "empty - ocr.md").exists()
 
 
+# --- --pages: page selection ----------------------------------------------------------
+
+
+def test_pages_subset_converts_only_selected_pages(monkeypatch, tmp_path, capsys):
+    texts = iter(["# One", "# Three"])
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    assert run(["--pages", "1,3", pdf_path]) == 0
+
+    assert len(captured) == 2  # page 2 never requested
+    content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+    assert content.endswith("# One\n\n---\n\n# Three")
+    assert "pages: 1,3" in content
+    assert re.search(r"\b2/2\b", capsys.readouterr().err)
+
+
+def test_pages_range_converts_only_range(monkeypatch, tmp_path):
+    texts = iter(["# Two", "# Three"])
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 4)
+
+    assert run(["--pages", "2-3", pdf_path]) == 0
+
+    assert len(captured) == 2
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
+        "# Two\n\n---\n\n# Three"
+    )
+
+
+def test_pages_unsorted_input_converts_in_document_order(monkeypatch, tmp_path):
+    texts = iter(["# One", "# Three"])
+    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    assert run(["--pages", "3,1", pdf_path]) == 0
+
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
+        "# One\n\n---\n\n# Three"
+    )
+
+
+def test_pages_front_matter_records_canonical_selection(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 5)
+
+    assert run(["--pages", "3,1-2", pdf_path]) == 0
+
+    assert "pages: 1-3" in (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+
+
+def test_pages_pattern_discovering_single_pdf_converts(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# One"))
+    make_pdf(tmp_path / "only.pdf", [(612, 792)] * 2)
+
+    assert run(["--pages", "1", str(tmp_path / "only*.pdf")]) == 0
+
+    assert (tmp_path / "only - ocr.md").read_text(encoding="utf-8").endswith("# One")
+
+
+@pytest.mark.parametrize("spec", ["", "a", "0", "10-7", "7-", "-10", "1,,2"])
+def test_pages_invalid_syntax_rejected_without_conversion(spec, tmp_path, capsys):
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    exit_code = run(["--pages", spec, pdf_path])
+
+    assert exit_code != 0
+    assert capsys.readouterr().out == ""
+    assert not (tmp_path / "doc - ocr.md").exists()
+
+
+def test_pages_out_of_range_aborts_without_output(monkeypatch, tmp_path, capsys):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    exit_code = run(["--pages", "1,4", pdf_path])
+
+    assert exit_code != 0
+    assert "page 4" in capsys.readouterr().err
+    assert capsys.readouterr().out == ""
+    assert captured == []  # no OCR request issued
+    assert not (tmp_path / "doc - ocr.md").exists()
+
+
+def test_pages_out_of_range_leaves_pre_existing_output_untouched(tmp_path):
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+    output = tmp_path / "doc - ocr.md"
+    output.write_text("STALE", encoding="utf-8")
+
+    assert run(["--pages", "99", pdf_path]) != 0
+
+    assert output.read_text(encoding="utf-8") == "STALE"
+
+
+def test_pages_rejected_for_multiple_files(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    make_pdf_corpus(tmp_path, ["doc-a", "doc-b"])
+
+    exit_code = run(["--pages", "1", str(tmp_path / "doc-*.pdf")])
+
+    assert exit_code != 0
+    assert "--pages" in capsys.readouterr().err
+    assert not (tmp_path / "doc-a - ocr.md").exists()
+    assert not (tmp_path / "doc-b - ocr.md").exists()
+
+
+def test_pages_rejected_for_image(tmp_path, capsys):
+    source = make_png(tmp_path / "scan.png")
+
+    exit_code = run(["--pages", "1", source])
+
+    assert exit_code != 0
+    assert "--pages" in capsys.readouterr().err
+    assert not (tmp_path / "scan - ocr.md").exists()
+
+
+def test_pages_missing_file_reports_file_not_found(tmp_path, capsys):
+    exit_code = run(["--pages", "1", tmp_path / "missing.pdf"])
+
+    assert exit_code != 0
+    assert "file not found" in capsys.readouterr().err
+
+
 # --- M1/M2: -j flag and pattern mode --------------------------------------------------
 
 

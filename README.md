@@ -1,0 +1,122 @@
+# ocr2md
+
+Convert PDF and image files to Markdown using a local OCR server.
+
+`ocr2md` rasterizes each page of a PDF (or normalizes a standalone image) and
+sends it to a locally running [llama.cpp](https://github.com/ggml-org/llama.cpp)
+server hosting the `LightOnOCR-3-0.8B` model. The recognized text is written
+to a Markdown file next to the input, with YAML front matter recording the
+source file, model, and conversion time, and `---` separators between pages.
+
+It is meant for turning scanned documents, screenshots, and image-based PDFs
+into plain Markdown that can be read, searched, or fed to other tools — without
+sending your documents to a cloud OCR service.
+
+## Requirements
+
+- Python 3.14 or newer
+- [uv](https://docs.astral.sh/uv/) (recommended) or pip
+- A local OCR server reachable at `http://127.0.0.1:8080`, serving the
+  `LightOnOCR-3-0.8B` model through an OpenAI-compatible chat-completions API
+  (e.g. `llama-server` with the model loaded). `ocr2md` does not start, stop,
+  or health-check the server — start it yourself before converting.
+
+## Install
+
+### With uv (recommended)
+
+```powershell
+uv tool install .
+```
+
+This installs the `ocr2md` command on your `PATH`. To upgrade later:
+
+```powershell
+uv tool install --force .
+```
+
+### With pip
+
+```powershell
+pip install .
+```
+
+### From source (development)
+
+```powershell
+uv sync
+```
+
+Then run the CLI from the project directory with `uv run ocr2md ...`, or
+install it into the project environment with `uv pip install -e .`.
+
+## Usage
+
+```powershell
+ocr2md <file>
+```
+
+`<file>` is a PDF (`.pdf`) or image (`.jpg`, `.jpeg`, `.png`) file, or a
+wildcard pattern matching several files in one directory, e.g.
+`doc-pages*.pdf`. The output is written beside the input with a
+` - ocr.md` suffix, overwriting any previous output:
+
+```powershell
+ocr2md report.pdf
+# -> report - ocr.md
+```
+
+### Options
+
+| Option | Description |
+|---|---|
+| `-j, --jobs N` | Maximum number of documents converted concurrently (default: `4`). |
+| `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
+| `--version` | Print the version and exit. |
+| `-h, --help` | Show help and exit. |
+
+### Examples
+
+Convert a single image:
+
+```powershell
+ocr2md scan.png
+```
+
+Convert only pages 1, 2, 3, 7–10, and 15 of a PDF:
+
+```powershell
+ocr2md --pages '1,2,3,7-10,15' my-document.pdf
+```
+
+Convert every PDF in a directory with two workers:
+
+```powershell
+ocr2md -j 2 'doc-*.pdf'
+```
+
+## Behavior notes
+
+- Progress is shown on stderr (one line per in-flight document); stdout stays
+  clean. Warnings and failures are collected and printed as a single summary
+  at the end of the run.
+- A failed document does not stop the others. The exit code is `0` when every
+  document converted (warnings are not failures) and `1` otherwise.
+- Pages that fail to rasterize, or return an empty OCR response, are skipped
+  with a warning and the document is marked partial.
+- If the OCR server is unreachable, the run fails with an error naming the
+  server URL. Pages already written stay on disk.
+- `--pages` is validated before any conversion: malformed specs, selections
+  for images or multi-file patterns, and pages beyond the document's page
+  count all abort the run without creating or modifying any output file.
+
+## Development
+
+```powershell
+uv sync
+uv run pytest -q
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

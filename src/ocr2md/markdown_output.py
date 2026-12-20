@@ -21,15 +21,32 @@ def derive_output_path(input_path: Path) -> Path:
     return input_path.with_name(input_path.stem + OUTPUT_SUFFIX)
 
 
-def render_front_matter(source_name: str, model: str, converted_at: datetime) -> str:
-    """YAML front matter recording the source file name, model, and time."""
-    return (
-        "---\n"
-        f"source: {source_name}\n"
-        f"model: {model}\n"
-        f"converted: {converted_at.isoformat(timespec='seconds')}\n"
-        "---\n\n"
+def render_front_matter(
+    source_name: str,
+    model: str,
+    converted_at: datetime,
+    pages: str | None = None,
+) -> str:
+    """YAML front matter recording the source file name, model, and time.
+
+    When ``pages`` is given, a ``pages:`` line records the canonical page
+    selection, distinguishing a partial conversion from a full-document one.
+    """
+    lines = [
+        "---",
+        f"source: {source_name}",
+    ]
+    if pages is not None:
+        lines.append(f"pages: {pages}")
+    lines.extend(
+        [
+            f"model: {model}",
+            f"converted: {converted_at.isoformat(timespec='seconds')}",
+            "---",
+            "",
+        ]
     )
+    return "\n".join(lines) + "\n"
 
 
 class MarkdownOutput:
