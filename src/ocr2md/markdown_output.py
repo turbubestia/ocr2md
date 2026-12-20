@@ -48,11 +48,14 @@ def render_front_matter(
     model: str,
     converted_at: datetime,
     pages: str | None = None,
+    grounding: bool = False,
 ) -> str:
     """YAML front matter recording the source file name, model, and time.
 
     When ``pages`` is given, a ``pages:`` line records the canonical page
     selection, distinguishing a partial conversion from a full-document one.
+    When ``grounding`` is set, a ``grounding: true`` line records that the
+    conversion used the grounding prompt (B9).
     """
     lines = [
         "---",
@@ -60,6 +63,8 @@ def render_front_matter(
     ]
     if pages is not None:
         lines.append(f"pages: {pages}")
+    if grounding:
+        lines.append("grounding: true")
     lines.extend(
         [
             f"model: {model}",

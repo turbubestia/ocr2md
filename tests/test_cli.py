@@ -897,3 +897,250 @@ def test_truncated_pdf_page_warns_and_marks_partial(monkeypatch, tmp_path, capsy
     captured = capsys.readouterr()
     assert "page 1: OCR response truncated" in captured.err
     assert "1 document(s): 0 ok, 1 partial, 0 failed" in captured.err
+
+
+# --- --bbox: grounding prompt and figure extraction (B1-B11) -------------------------
+
+
+def test_bbox_image_extracts_figure_and_rewrites_markdown(monkeypatch, tmp_path, capsys):
+    captured = install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![title](80,70,920,140)\n# Report\n\n"
+            "![image](0,0,500,500)\nA solar-powered factory.\n\nBody text."
+        ),
+    )
+    source = make_png(tmp_path / "scan.png", size=(100, 100))
+
+    assert run(["--bbox-keep", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "grounding: true" in content
+    assert "![title](80,70,920,140)" in content  # non-image labels stay verbatim
+    assert "![A solar-powered factory.](scan/figure-1.png)" in content
+    assert "A solar-powered factory.\n" not in content  # description consumed as alt
+    with Image.open(tmp_path / "scan" / "figure-1.png") as figure:
+        assert figure.size == (50, 50)
+    body = request_body(captured[0])
+    assert [part["type"] for part in body["messages"][0]["content"]] == [
+        "image_url",
+        "text",
+    ]
+    assert body["messages"][0]["content"][1] == {"type": "text", "text": "grounding"}
+    assert "summary:" not in capsys.readouterr().err
+
+
+def test_bbox_same_line_description_becomes_alt_text(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![image](239,237,741,263) Block diagram showing input u(t).\n\n"
+            "![caption](218,272,557,283) Fig. 1 Mathematical formalism."
+        ),
+    )
+    source = make_png(tmp_path / "scan.png", size=(1000, 1000))
+
+    assert run(["--bbox", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "![Block diagram showing input u(t).](scan/figure-1.png)" in content
+    assert "Fig. 1 Mathematical formalism." in content  # caption label stripped
+    assert "![caption]" not in content
+    with Image.open(tmp_path / "scan" / "figure-1.png") as figure:
+        assert figure.size == (502, 26)
+
+
+def test_bbox_pdf_numbers_figures_across_pages(monkeypatch, tmp_path):
+    texts = iter(
+        [
+            "![image](0,0,100,100)\nFirst.",
+            "![image](0,0,100,100)\nSecond.\n\n![image](0,0,100,100)\nThird.",
+        ]
+    )
+    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 2)
+
+    assert run(["--bbox", pdf_path]) == 0
+
+    content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+    assert "![First.](doc/figure-1.png)" in content
+    assert "![Second.](doc/figure-2.png)" in content
+    assert "![Third.](doc/figure-3.png)" in content
+    for number in (1, 2, 3):
+        assert (tmp_path / "doc" / f"figure-{number}.png").exists()
+
+
+def test_bbox_invalid_box_warns_and_keeps_placeholder(monkeypatch, tmp_path, capsys):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion("![image](20,10,20,30)\nDegenerate."),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "![image](20,10,20,30)" in content
+    assert "Degenerate." in content
+    assert not (tmp_path / "scan").exists()
+    captured = capsys.readouterr()
+    assert "scan.png: invalid bounding box" in captured.err
+    assert "1 document(s): 0 ok, 1 partial, 0 failed" in captured.err
+
+
+def test_bbox_without_image_placeholders_creates_no_folder(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion("![text](0,0,100,100)\nHello.")
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox", source]) == 0
+
+    assert "grounding: true" in (tmp_path / "scan - ocr.md").read_text(
+        encoding="utf-8"
+    )
+    assert not (tmp_path / "scan").exists()
+
+
+def test_bbox_with_pages_records_front_matter_and_extracts(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion("![image](0,0,100,100)\nAlt.")
+    )
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    assert run(["--bbox", "--pages", "2", pdf_path]) == 0
+
+    content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+    assert "pages: 2\ngrounding: true\nmodel:" in content
+    assert "![Alt.](doc/figure-1.png)" in content
+    assert (tmp_path / "doc" / "figure-1.png").exists()
+
+
+def test_bbox_abort_keeps_figures_already_written(monkeypatch, tmp_path):
+    call_count = {"n": 0}
+
+    def handler(request):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return chat_completion("![image](0,0,100,100)\nFirst.")
+        raise httpx2.ConnectError("Connection refused")
+
+    install_mock_server(monkeypatch, handler)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 2)
+
+    assert run(["--bbox", pdf_path]) != 0
+
+    assert (tmp_path / "doc" / "figure-1.png").exists()
+    assert "![First.](doc/figure-1.png)" in (tmp_path / "doc - ocr.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_bbox_truncated_response_still_extracts_complete_placeholder(
+    monkeypatch, tmp_path, capsys
+):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![image](0,0,100,100)\nAlt.", finish_reason="length"
+        ),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox", source]) == 0
+
+    assert (tmp_path / "scan" / "figure-1.png").exists()
+    assert "![Alt.](scan/figure-1.png)" in (tmp_path / "scan - ocr.md").read_text(
+        encoding="utf-8"
+    )
+    assert "truncated" in capsys.readouterr().err
+
+
+def test_bbox_chart_extracts_figure_and_keeps_table(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![chart](101,84,818,270) <table>\n"
+            "  <thead>\n"
+            "    <tr><th>RLC entry (1,1)</th></tr>\n"
+            "  </thead>\n"
+            "  <tbody>\n"
+            "    <tr><td>-10⁻¹</td></tr>\n"
+            "  </tbody>\n"
+            "</table>"
+        ),
+    )
+    source = make_png(tmp_path / "scan.png", size=(1000, 1000))
+
+    assert run(["--bbox", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "![](scan/figure-1.png)" in content
+    assert "<table>" in content
+    assert "<td>-10⁻¹</td>" in content
+    assert "![chart]" not in content
+    with Image.open(tmp_path / "scan" / "figure-1.png") as figure:
+        assert figure.size == (717, 186)
+
+
+def test_bbox_strips_other_labels_by_default(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![title](217,118,714,159) arXiv:2003.08711v2 [math.DS] 22 Sep 2020\n\n"
+            "![text](218,190,506,203) D.S. Karachalios\n\n"
+            "![list](234,407,762,692)\n- Section 2 contains...\n\n"
+            "![image](0,0,100,100) A figure."
+        ),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "arXiv:2003.08711v2 [math.DS] 22 Sep 2020" in content
+    assert "D.S. Karachalios" in content
+    assert "- Section 2 contains..." in content
+    assert "![A figure.](scan/figure-1.png)" in content
+    assert "![" not in content.replace("![A figure.](scan/figure-1.png)", "")
+
+
+def test_bbox_keep_preserves_all_labels(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![title](217,118,714,159) arXiv:2003.08711v2\n\n"
+            "![image](0,0,100,100) A figure."
+        ),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox-keep", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "![title](217,118,714,159) arXiv:2003.08711v2" in content
+    assert "![A figure.](scan/figure-1.png)" in content
+    assert (tmp_path / "scan" / "figure-1.png").exists()
+
+
+def test_bbox_and_bbox_keep_are_mutually_exclusive(tmp_path, capsys):
+    source = make_png(tmp_path / "scan.png")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--bbox", "--bbox-keep", str(source)])
+
+    assert exc_info.value.code != 0
+    assert "not allowed with argument" in capsys.readouterr().err
+    assert not (tmp_path / "scan - ocr.md").exists()
+
+
+def test_bbox_is_not_persisted_in_settings(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox", source]) == 0
+
+    assert not settings_file(tmp_path).exists()

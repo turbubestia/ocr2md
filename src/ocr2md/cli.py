@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .display import DisplayCoordinator
 from .dispatch import run_documents
+from .grounding import FigureExtractor
 from .expand import (
     IMAGE_EXTENSIONS,
     PDF_EXTENSION,
@@ -67,6 +68,23 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "convert only the given pages of a single PDF, as a comma-separated "
             "list of page numbers and ranges, e.g. '1,2,3,7-10,15'"
+        ),
+    )
+    bbox_group = parser.add_mutually_exclusive_group()
+    bbox_group.add_argument(
+        "--bbox",
+        action="store_true",
+        help=(
+            "use the grounding prompt, extract image regions as PNG figures "
+            "beside the Markdown output, and strip all other grounding labels"
+        ),
+    )
+    bbox_group.add_argument(
+        "--bbox-keep",
+        action="store_true",
+        help=(
+            "use the grounding prompt and extract image regions as PNG "
+            "figures beside the Markdown output, keeping all grounding labels"
         ),
     )
     parser.add_argument(
@@ -172,7 +190,13 @@ def main(argv: list[str] | None = None) -> int:
         outcomes = run_documents(
             candidates,
             lambda path: _convert_document(
-                path, client, display, page_selection, config.model_name
+                path,
+                client,
+                display,
+                page_selection,
+                config.model_name,
+                args.bbox or args.bbox_keep,
+                args.bbox_keep,
             ),
             args.jobs,
         )
@@ -191,13 +215,17 @@ def _convert_document(
     display: DisplayCoordinator,
     page_selection: PageSelection | None = None,
     model_name: str = "",
+    bbox: bool = False,
+    keep_labels: bool = False,
 ) -> DocumentOutcome:
     """Convert one document; never prints, returns the outcome (M5, M8)."""
     suffix = path.suffix.lower()
     if suffix == PDF_EXTENSION:
-        return _convert_pdf(path, client, display, page_selection, model_name)
+        return _convert_pdf(
+            path, client, display, page_selection, model_name, bbox, keep_labels
+        )
     if suffix in IMAGE_EXTENSIONS:
-        return _convert_image(path, client, display, model_name)
+        return _convert_image(path, client, display, model_name, bbox, keep_labels)
     # Unreachable through the CLI (plain paths validate, patterns filter),
     # but the isolation guarantee stays total.
     return DocumentOutcome(
@@ -208,7 +236,12 @@ def _convert_document(
 
 
 def _convert_image(
-    path: Path, client: OCRClient, display: DisplayCoordinator, model_name: str
+    path: Path,
+    client: OCRClient,
+    display: DisplayCoordinator,
+    model_name: str,
+    bbox: bool = False,
+    keep_labels: bool = False,
 ) -> DocumentOutcome:
     label = str(path)
     try:
@@ -222,14 +255,27 @@ def _convert_image(
     display.start(path, 1)
     try:
         try:
-            result = client.ocr_image(page=path.name, image_png=raster)
+            result = client.ocr_image(
+                page=path.name, image_png=raster, grounding=bbox
+            )
         except OCRAbortError as exc:
             return DocumentOutcome(
                 label=label, status=DocumentStatus.FAILED, failure=str(exc)
             )
 
         warnings: list[str] = []
-        front_matter = render_front_matter(path.name, model_name, datetime.now())
+        front_matter = render_front_matter(
+            path.name, model_name, datetime.now(), grounding=bbox
+        )
+        text = result.text
+        if bbox:
+            processed = FigureExtractor(
+                path, keep_labels=keep_labels
+            ).process_page(text, raster)
+            text = processed.text
+            warnings.extend(
+                f"{path.name}: {warning}" for warning in processed.warnings
+            )
         with MarkdownOutput(derive_output_path(path), front_matter) as output:
             if result.status is PageStatus.EMPTY:
                 warnings.append(f"empty OCR response for {path.name}")
@@ -238,7 +284,7 @@ def _convert_image(
                     f"OCR response truncated for {path.name} "
                     f"(generation limit reached)"
                 )
-            output.append_page(result.text)
+            output.append_page(text)
         display.tick(path)
         status = DocumentStatus.PARTIAL if warnings else DocumentStatus.OK
         return DocumentOutcome(label=label, status=status, warnings=tuple(warnings))
@@ -252,6 +298,8 @@ def _convert_pdf(
     display: DisplayCoordinator,
     page_selection: PageSelection | None = None,
     model_name: str = "",
+    bbox: bool = False,
+    keep_labels: bool = False,
 ) -> DocumentOutcome:
     label = str(path)
     try:
@@ -277,7 +325,9 @@ def _convert_pdf(
         model_name,
         datetime.now(),
         pages=page_selection.to_spec() if page_selection is not None else None,
+        grounding=bbox,
     )
+    extractor = FigureExtractor(path, keep_labels=keep_labels) if bbox else None
     try:
         with MarkdownOutput(output_path, front_matter, pdf_output=True) as output:
             for page_no in selected:
@@ -293,7 +343,9 @@ def _convert_pdf(
                     continue
 
                 try:
-                    result = client.ocr_image(page=str(page_no), image_png=raster)
+                    result = client.ocr_image(
+                        page=str(page_no), image_png=raster, grounding=bbox
+                    )
                 except OCRAbortError as exc:
                     # Document-level abort: pages already appended stay on disk
                     # (kickoff R6, per document); the rest of the run continues
@@ -302,6 +354,14 @@ def _convert_pdf(
                     failure = str(exc)
                     break
 
+                text = result.text
+                if extractor is not None:
+                    processed = extractor.process_page(text, raster)
+                    text = processed.text
+                    warnings.extend(
+                        f"page {page_no}: {warning}"
+                        for warning in processed.warnings
+                    )
                 if result.status is PageStatus.EMPTY:
                     warnings.append(f"page {page_no}: empty OCR response")
                 elif result.status is PageStatus.TRUNCATED:
@@ -309,7 +369,7 @@ def _convert_pdf(
                         f"page {page_no}: OCR response truncated "
                         f"(generation limit reached)"
                     )
-                output.append_pdf_page(page_no, result.text)
+                output.append_pdf_page(page_no, text)
                 display.tick(path)
     finally:
         source.close()

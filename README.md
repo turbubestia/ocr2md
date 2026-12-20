@@ -73,6 +73,8 @@ ocr2md report.pdf
 |---|---|
 | `-j, --jobs N` | Maximum number of documents converted concurrently (default: `4`). |
 | `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
+| `--bbox` | Use the model's grounding prompt and extract `image` and `chart` regions as PNG figures. Each figure is cropped from the page raster and saved in a subfolder named after the input file's stem (e.g. `report/figure-1.png`); `image` figures link with the model's description as alt text, while `chart` figures link with empty alt text and the model's HTML table is kept. All other grounding labels are stripped, keeping only their content; malformed bounding boxes produce warnings. The mode is recorded in the output's front matter as `grounding: true`. |
+| `--bbox-keep` | Like `--bbox`, but keeps all grounding labels verbatim in the Markdown instead of stripping them. Mutually exclusive with `--bbox`. |
 | `--model-url URL` | Base URL of the OCR server (default: saved setting, or `http://127.0.0.1:8080`). |
 | `--model-name NAME` | Model name served by the OCR server (default: saved setting, or `LightOnOCR-3-0.8B`). |
 | `--version` | Print the version and exit. |
@@ -102,6 +104,19 @@ Use a different OCR server and model:
 
 ```powershell
 ocr2md --model-url http://192.168.1.147:8080 --model-name LightOnOCR-3-0.8B report.pdf
+```
+
+Extract figures with grounding mode:
+
+```powershell
+ocr2md --bbox report.pdf
+# -> report - ocr.md, report/figure-1.png, report/figure-2.png, ...
+```
+
+Keep the grounding labels in the Markdown as well:
+
+```powershell
+ocr2md --bbox-keep report.pdf
 ```
 
 ## Behavior notes

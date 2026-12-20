@@ -63,24 +63,26 @@ class OCRClient:
             max_retries=0,
         )
 
-    def ocr_image(self, page: str, image_png: bytes) -> PageResult:
+    def ocr_image(
+        self, page: str, image_png: bytes, *, grounding: bool = False
+    ) -> PageResult:
         """OCR one RGB PNG raster and return its page result.
 
         The request carries only the image — no prompt or instruction text (R4).
+        With ``grounding``, the ``grounding`` prompt is appended after the
+        image so the model returns labelled bounding boxes (B2).
         """
         data_url = "data:image/png;base64," + base64.b64encode(image_png).decode("ascii")
+        content: list[dict] = [
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ]
+        if grounding:
+            content.append({"type": "text", "text": "grounding"})
         try:
             completion = self._client.chat.completions.create(
                 model=self._model_name,
                 max_tokens=MAX_TOKENS,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": data_url}},
-                        ],
-                    }
-                ],
+                messages=[{"role": "user", "content": content}],
             )
         except openai.APIConnectionError as exc:
             raise OCRAbortError(

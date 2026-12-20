@@ -63,6 +63,35 @@ def test_front_matter_records_page_selection(tmp_path):
     )
 
 
+def test_front_matter_records_grounding_after_pages(tmp_path):
+    from datetime import datetime
+
+    from ocr2md.markdown_output import MarkdownOutput, render_front_matter
+
+    output_path = tmp_path / "doc - ocr.md"
+    front_matter = render_front_matter(
+        "doc.pdf",
+        "LightOnOCR-3-0.8B",
+        datetime(2026, 12, 12, 21, 30, 0),
+        pages="1,3,7-10",
+        grounding=True,
+    )
+
+    with MarkdownOutput(output_path, front_matter) as writer:
+        writer.append_page("# One")
+
+    assert output_path.read_text(encoding="utf-8") == (
+        "---\n"
+        "source: doc.pdf\n"
+        "pages: 1,3,7-10\n"
+        "grounding: true\n"
+        "model: LightOnOCR-3-0.8B\n"
+        "converted: 2026-12-12T21:30:00\n"
+        "---\n\n"
+        "# One"
+    )
+
+
 def test_run_start_truncates_pre_existing_output(tmp_path):
     output = tmp_path / "scan.md"
     output.write_text("OLD CONTENT THAT MUST DISAPPEAR", encoding="utf-8")

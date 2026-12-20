@@ -45,6 +45,16 @@ def test_request_shape_is_image_only_with_fixed_target(monkeypatch):
     assert content[0]["image_url"]["url"].startswith("data:image/png;base64,")
 
 
+def test_grounding_request_appends_grounding_prompt(monkeypatch):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("ok"))
+
+    make_client().ocr_image("1", b"png-bytes", grounding=True)
+
+    content = request_body(captured[0])["messages"][0]["content"]
+    assert [part["type"] for part in content] == ["image_url", "text"]
+    assert content[1] == {"type": "text", "text": "grounding"}
+
+
 def test_empty_response_is_warn_status(monkeypatch):
     install_mock_server(monkeypatch, lambda req: chat_completion(""))
 
