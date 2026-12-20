@@ -92,14 +92,52 @@ def test_front_matter_records_grounding_after_pages(tmp_path):
     )
 
 
-def test_run_start_truncates_pre_existing_output(tmp_path):
+def test_first_processed_append_truncates_pre_existing_output(tmp_path):
     output = tmp_path / "scan.md"
     output.write_text("OLD CONTENT THAT MUST DISAPPEAR", encoding="utf-8")
 
-    with MarkdownOutput(output) as writer:
-        writer.append_page("# Fresh")
+    writer = MarkdownOutput(output)
+    assert output.read_text(encoding="utf-8") == "OLD CONTENT THAT MUST DISAPPEAR"
+    writer.append_page("# Fresh")
+    writer.close()
 
     assert output.read_text(encoding="utf-8") == "# Fresh"
+
+
+def test_failed_pages_before_first_processed_are_written_in_order(tmp_path):
+    output_path = tmp_path / "doc.md"
+
+    with MarkdownOutput(output_path, pdf_output=True) as writer:
+        writer.append_pdf_page(1, "Failed to process page 1: boom", processed=False)
+        writer.append_pdf_page(2, "Failed to process page 2: boom", processed=False)
+        writer.append_pdf_page(3, "# Three")
+
+    assert output_path.read_text(encoding="utf-8").endswith(
+        'Failed to process page 1: boom\n\n<div class="page-break">page 2</div>\n\n'
+        'Failed to process page 2: boom\n\n<div class="page-break">page 3</div>\n\n# Three'
+    )
+
+
+def test_only_failed_pages_create_no_file(tmp_path):
+    output_path = tmp_path / "doc.md"
+
+    with MarkdownOutput(output_path, pdf_output=True) as writer:
+        writer.append_pdf_page(1, "Failed to process page 1: boom", processed=False)
+        writer.append_pdf_page(2, "Failed to process page 2: boom", processed=False)
+
+    assert not output_path.exists()
+
+
+def test_failed_generic_page_before_processed_keeps_separator(tmp_path):
+    output_path = tmp_path / "doc.md"
+
+    with MarkdownOutput(output_path) as writer:
+        writer.append_page("Failed to process page 1: boom", processed=False)
+        writer.append_page("# Two")
+
+    assert output_path.read_text(encoding="utf-8") == (
+        "Failed to process page 1: boom\n\n---\n\n# Two"
+    )
 
 
 def test_pages_are_separated_by_rule(tmp_path):

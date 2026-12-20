@@ -7,6 +7,7 @@ import io
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import httpx2
@@ -201,10 +202,13 @@ def test_unreachable_server_names_base_url_and_exits_nonzero(monkeypatch, tmp_pa
 
 
 def test_pdf_converts_pages_in_order_with_markers_and_progress(monkeypatch, tmp_path, capsys):
-    texts = iter(["# One", "# Two", "# Three"])
-    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    # Distinct page sizes route responses per page deterministically.
+    texts = {(1275, 1651): "# One", (834, 625): "# Two", (625, 834): "# Three"}
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
+    )
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 3)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400)])
 
     assert run([pdf_path]) == 0
 
@@ -228,34 +232,34 @@ def test_pdf_converts_pages_in_order_with_markers_and_progress(monkeypatch, tmp_
     assert re.search(r"\b3/3\b", captured.err)
 
 
-def test_pdf_mid_run_api_error_aborts_but_keeps_completed_pages(monkeypatch, tmp_path, capsys):
-    call_count = {"n": 0}
-
+def test_pdf_mid_run_api_error_writes_error_line_and_continues(monkeypatch, tmp_path, capsys):
     def handler(request):
-        call_count["n"] += 1
-        if call_count["n"] == 1:
-            return chat_completion("# One")
-        raise httpx2.ConnectError("Connection refused")
+        if image_dimensions(request) == (834, 625):  # page 2
+            raise httpx2.ConnectError("Connection refused")
+        return chat_completion("# One" if image_dimensions(request) == (1275, 1651) else "# Three")
 
-    install_mock_server(monkeypatch, handler)
+    captured = install_mock_server(monkeypatch, handler)
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 3)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400)])
 
-    assert run([pdf_path]) != 0
+    assert run([pdf_path]) == 0  # partial, not failed: pages 1 and 3 processed
 
-    # Page 1 and the failed page's marker survive the abort; page 3 was never requested.
-    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
-        '# One\n\n<div class="page-break">page 2</div>\n\n'
-    )
-    assert call_count["n"] == 2
+    assert len(captured) == 3  # every page attempted despite the page-2 abort
+    content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+    assert content.startswith("---\n")
+    assert '# One\n\n<div class="page-break">page 2</div>\n\n' in content
+    assert "Failed to process page 2: cannot reach the OCR server" in content
+    assert content.endswith('<div class="page-break">page 3</div>\n\n# Three')
     assert "http://127.0.0.1:8080" in capsys.readouterr().err
 
 
 def test_pdf_raster_failure_warns_skips_and_continues(monkeypatch, tmp_path, capsys):
-    texts = iter(["# One", "# Three"])
-    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    texts = {(1275, 1651): "# One", (625, 834): "# Three"}
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
+    )
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 3)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400)])
 
     real_render = PdfSource.render_page
 
@@ -269,22 +273,25 @@ def test_pdf_raster_failure_warns_skips_and_continues(monkeypatch, tmp_path, cap
     assert run([pdf_path]) == 0
 
     assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
-        '# One\n\n<div class="page-break">page 2</div>\n\n\n\n'
+        '# One\n\n<div class="page-break">page 2</div>\n\n'
+        'Failed to process page 2: page 2: synthetic raster failure\n\n'
         '<div class="page-break">page 3</div>\n\n# Three'
     )
     captured = capsys.readouterr()
     assert "page 2" in captured.err
-    assert "rasterization failed" in captured.err
+    assert "synthetic raster failure" in captured.err
     assert captured.out == (
         "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
     )
 
 
 def test_pdf_empty_page_response_warns_and_continues(monkeypatch, tmp_path, capsys):
-    texts = iter(["# One", "", "# Three"])
-    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    texts = {(1275, 1651): "# One", (834, 625): "", (625, 834): "# Three"}
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
+    )
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 3)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400)])
 
     assert run([pdf_path]) == 0
 
@@ -327,10 +334,12 @@ def test_zero_page_pdf_fails_without_output(tmp_path, capsys):
 
 
 def test_pages_subset_converts_only_selected_pages(monkeypatch, tmp_path, capsys):
-    texts = iter(["# One", "# Three"])
-    captured = install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    texts = {(1275, 1651): "# One", (625, 834): "# Three"}
+    captured = install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
+    )
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 3)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400)])
 
     assert run(["--pages", "1,3", pdf_path]) == 0
 
@@ -344,10 +353,12 @@ def test_pages_subset_converts_only_selected_pages(monkeypatch, tmp_path, capsys
 
 
 def test_pages_range_converts_only_range(monkeypatch, tmp_path):
-    texts = iter(["# Two", "# Three"])
-    captured = install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    texts = {(834, 625): "# Two", (625, 834): "# Three"}
+    captured = install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
+    )
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 4)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400), (200, 200)])
 
     assert run(["--pages", "2-3", pdf_path]) == 0
 
@@ -358,10 +369,12 @@ def test_pages_range_converts_only_range(monkeypatch, tmp_path):
 
 
 def test_pages_unsorted_input_converts_in_document_order(monkeypatch, tmp_path):
-    texts = iter(["# One", "# Three"])
-    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
+    texts = {(1275, 1651): "# One", (625, 834): "# Three"}
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
+    )
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 3)
+    make_pdf(pdf_path, [(612, 792), (400, 300), (300, 400)])
 
     assert run(["--pages", "3,1", pdf_path]) == 0
 
@@ -553,6 +566,133 @@ def test_jobs_flag_functional(monkeypatch, tmp_path, capsys):
         assert (tmp_path / f"{stem} - ocr.md").exists()
 
 
+def test_jobs_bounds_concurrent_pages_within_one_document(monkeypatch, tmp_path):
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    def handler(request):
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        time.sleep(0.05)
+        with lock:
+            state["in_flight"] -= 1
+        return chat_completion("# Page")
+
+    install_mock_server(monkeypatch, handler)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 10)
+
+    assert run(["-j", "4", pdf_path]) == 0
+
+    assert state["max_in_flight"] == 4  # pages, not documents, fill the pool
+
+
+def test_jobs_one_serializes_pages(monkeypatch, tmp_path):
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    def handler(request):
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        time.sleep(0.02)
+        with lock:
+            state["in_flight"] -= 1
+        return chat_completion("# Page")
+
+    install_mock_server(monkeypatch, handler)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 4)
+
+    assert run(["-j", "1", pdf_path]) == 0
+
+    assert state["max_in_flight"] == 1
+
+
+def test_short_documents_do_not_starve_the_pool(monkeypatch, tmp_path):
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    def handler(request):
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        time.sleep(0.05)
+        with lock:
+            state["in_flight"] -= 1
+        return chat_completion("# Page")
+
+    install_mock_server(monkeypatch, handler)
+    for stem in ["doc-a", "doc-b", "doc-c"]:
+        make_pdf(tmp_path / f"{stem}.pdf", [(612, 792)])
+    make_pdf(tmp_path / "doc-d.pdf", [(612, 792)] * 10)
+
+    assert run(["-j", "4", str(tmp_path / "doc-*.pdf")]) == 0
+
+    assert state["max_in_flight"] == 4
+
+
+def test_out_of_order_completion_still_writes_pages_in_order(monkeypatch, tmp_path):
+    # Page 1 is slow, page 2 fast: completion order must not leak into output.
+    def handler(request):
+        if image_dimensions(request) == (1275, 1651):
+            time.sleep(0.15)
+            return chat_completion("# One")
+        return chat_completion("# Two")
+
+    install_mock_server(monkeypatch, handler)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792), (400, 300)])
+
+    assert run(["-j", "2", pdf_path]) == 0
+
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
+        '# One\n\n<div class="page-break">page 2</div>\n\n# Two'
+    )
+
+
+def test_all_pages_aborting_fails_document_without_output(monkeypatch, tmp_path, capsys):
+    def handler(request):
+        raise httpx2.ConnectError("Connection refused")
+
+    install_mock_server(monkeypatch, handler)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+    output = tmp_path / "doc - ocr.md"
+    output.write_text("STALE", encoding="utf-8")
+
+    assert run([pdf_path]) != 0
+
+    assert output.read_text(encoding="utf-8") == "STALE"
+    assert "doc.pdf" in capsys.readouterr().err
+
+
+def test_all_pages_raster_failing_fails_document_without_output(monkeypatch, tmp_path):
+    def broken_render(self, index):
+        raise RasterError(f"page {index + 1}: synthetic raster failure")
+
+    monkeypatch.setattr(PdfSource, "render_page", broken_render)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 2)
+
+    assert run([pdf_path]) != 0
+
+    assert not (tmp_path / "doc - ocr.md").exists()
+
+
+def test_image_abort_creates_no_output(monkeypatch, tmp_path):
+    def handler(request):
+        raise httpx2.ConnectError("Connection refused")
+
+    install_mock_server(monkeypatch, handler)
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) != 0
+
+    assert not (tmp_path / "scan - ocr.md").exists()
+
+
 # --- M5: failure isolation -------------------------------------------------------------
 
 
@@ -585,32 +725,30 @@ def test_one_document_fails_others_continue(monkeypatch, tmp_path, capsys):
 def test_failed_pdf_keeps_partial_pages_while_sibling_completes(
     monkeypatch, tmp_path, capsys
 ):
-    make_pdf(tmp_path / "doc-a.pdf", [(612, 792)] * 3)  # fails at page 2
-    make_pdf(tmp_path / "doc-b.pdf", [(400, 300)] * 2)  # healthy
-
-    lock = threading.Lock()
-    calls_a = {"n": 0}
+    # doc-a fails at page 2 (400x300); doc-b is healthy (200x200).
+    make_pdf(tmp_path / "doc-a.pdf", [(612, 792), (400, 300), (300, 400)])
+    make_pdf(tmp_path / "doc-b.pdf", [(200, 200)] * 2)
 
     def handler(request):
-        _, height = image_dimensions(request)
-        if height > 1000:  # doc-a pages (612x792 pt render 1651 px tall)
-            with lock:
-                calls_a["n"] += 1
-                n = calls_a["n"]
-            if n == 2:
-                raise httpx2.ConnectError("Connection refused")
-            return chat_completion(f"# A{n}")
+        dimensions = image_dimensions(request)
+        if dimensions == (834, 625):
+            raise httpx2.ConnectError("Connection refused")
+        if dimensions == (1275, 1651):
+            return chat_completion("# A1")
+        if dimensions == (625, 834):
+            return chat_completion("# A3")
         return chat_completion("# B")
 
     install_mock_server(monkeypatch, handler)
 
     exit_code = run([str(tmp_path / "doc-*.pdf")])
 
-    assert exit_code != 0
-    # The failed document keeps page 1 and page 2's marker before the abort.
-    assert (tmp_path / "doc-a - ocr.md").read_text(encoding="utf-8").endswith(
-        '# A1\n\n<div class="page-break">page 2</div>\n\n'
-    )
+    assert exit_code == 0  # doc-a is partial, not failed
+    # The failed page keeps its marker and error line; later pages continue.
+    content_a = (tmp_path / "doc-a - ocr.md").read_text(encoding="utf-8")
+    assert '# A1\n\n<div class="page-break">page 2</div>\n\n' in content_a
+    assert "Failed to process page 2: cannot reach the OCR server" in content_a
+    assert content_a.endswith('<div class="page-break">page 3</div>\n\n# A3')
     assert (tmp_path / "doc-b - ocr.md").read_text(encoding="utf-8").endswith(
         '# B\n\n<div class="page-break">page 2</div>\n\n# B'
     )
@@ -951,15 +1089,15 @@ def test_bbox_same_line_description_becomes_alt_text(monkeypatch, tmp_path):
 
 
 def test_bbox_pdf_numbers_figures_across_pages(monkeypatch, tmp_path):
-    texts = iter(
-        [
-            "![image](0,0,100,100)\nFirst.",
-            "![image](0,0,100,100)\nSecond.\n\n![image](0,0,100,100)\nThird.",
-        ]
+    texts = {
+        (1275, 1651): "![image](0,0,100,100)\nFirst.",
+        (834, 625): "![image](0,0,100,100)\nSecond.\n\n![image](0,0,100,100)\nThird.",
+    }
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion(texts[image_dimensions(req)])
     )
-    install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 2)
+    make_pdf(pdf_path, [(612, 792), (400, 300)])
 
     assert run(["--bbox", pdf_path]) == 0
 
@@ -969,6 +1107,27 @@ def test_bbox_pdf_numbers_figures_across_pages(monkeypatch, tmp_path):
     assert "![Third.](doc/figure-3.png)" in content
     for number in (1, 2, 3):
         assert (tmp_path / "doc" / f"figure-{number}.png").exists()
+
+
+def test_bbox_figures_numbered_in_document_order_despite_completion_order(
+    monkeypatch, tmp_path
+):
+    # Page 1 is slow, page 2 fast: figure numbers must follow document order.
+    def handler(request):
+        if image_dimensions(request) == (1275, 1651):
+            time.sleep(0.15)
+            return chat_completion("![image](0,0,100,100)\nFirst.")
+        return chat_completion("![image](0,0,100,100)\nSecond.")
+
+    install_mock_server(monkeypatch, handler)
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792), (400, 300)])
+
+    assert run(["--bbox", "-j", "2", pdf_path]) == 0
+
+    content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+    assert "![First.](doc/figure-1.png)" in content
+    assert "![Second.](doc/figure-2.png)" in content
 
 
 def test_bbox_invalid_box_warns_and_keeps_placeholder(monkeypatch, tmp_path, capsys):
@@ -1019,24 +1178,21 @@ def test_bbox_with_pages_records_front_matter_and_extracts(monkeypatch, tmp_path
 
 
 def test_bbox_abort_keeps_figures_already_written(monkeypatch, tmp_path):
-    call_count = {"n": 0}
-
     def handler(request):
-        call_count["n"] += 1
-        if call_count["n"] == 1:
-            return chat_completion("![image](0,0,100,100)\nFirst.")
-        raise httpx2.ConnectError("Connection refused")
+        if image_dimensions(request) == (834, 625):  # page 2 aborts
+            raise httpx2.ConnectError("Connection refused")
+        return chat_completion("![image](0,0,100,100)\nFirst.")
 
     install_mock_server(monkeypatch, handler)
     pdf_path = tmp_path / "doc.pdf"
-    make_pdf(pdf_path, [(612, 792)] * 2)
+    make_pdf(pdf_path, [(612, 792), (400, 300)])
 
-    assert run(["--bbox", pdf_path]) != 0
+    assert run(["--bbox", pdf_path]) == 0  # partial: page 1 processed
 
     assert (tmp_path / "doc" / "figure-1.png").exists()
-    assert "![First.](doc/figure-1.png)" in (tmp_path / "doc - ocr.md").read_text(
-        encoding="utf-8"
-    )
+    content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
+    assert "![First.](doc/figure-1.png)" in content
+    assert "Failed to process page 2: cannot reach the OCR server" in content
 
 
 def test_bbox_truncated_response_still_extracts_complete_placeholder(

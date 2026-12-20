@@ -3,18 +3,23 @@ wildcard pattern (M1-M9), with an optional --pages selection for a single PDF.
 
 Conversion never prints: warnings and failures are deferred to the end-of-run
 summary (M8). All diagnostics go to stderr; stdout stays clean.
+
+Pages are converted by a single global pool bounded by --jobs (P1, P2);
+assembly writes each document's pages in document order regardless of
+completion order (P3).
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from importlib.metadata import version as package_version
 from pathlib import Path
 
 from .display import DisplayCoordinator
-from .dispatch import run_documents
+from .dispatch import PageFailure, PageResult as DispatchPageResult, run_plans
 from .grounding import FigureExtractor
 from .expand import (
     IMAGE_EXTENSIONS,
@@ -24,16 +29,10 @@ from .expand import (
     is_pattern,
 )
 from .markdown_output import MarkdownOutput, derive_output_path, render_front_matter
-from .ocr_client import OCRClient, OCRAbortError, PageStatus
+from .ocr_client import OCRClient, PageResult, PageStatus
 from .page_selection import PageSelection, PageSelectionError, parse_page_selection
 from .settings import ModelConfig, SettingsError, resolve_config, save_config
-from .pdf_source import (
-    ImageError,
-    PdfSource,
-    PdfSourceError,
-    RasterError,
-    normalize_image_to_png,
-)
+from .pdf_source import PdfSource, PdfSourceError, normalize_image_to_png
 from .report import DocumentOutcome, DocumentStatus, exit_code_for, render_summary
 
 DEFAULT_JOBS = 4
@@ -59,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=DEFAULT_JOBS,
         metavar="N",
-        help="maximum number of documents converted concurrently (default: %(default)s)",
+        help="maximum number of pages converted concurrently (default: %(default)s)",
     )
     parser.add_argument(
         "--pages",
@@ -160,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         # Bounds are checked before dispatch so an out-of-range page aborts
         # the whole run (decision 1) instead of becoming a per-document
         # failure inside the isolation model. The document is opened solely
-        # to learn its page count; _convert_pdf re-opens it as usual.
+        # to learn its page count; planning re-opens it as usual.
         try:
             source = PdfSource(candidates[0])
         except PdfSourceError as exc:
@@ -187,17 +186,14 @@ def main(argv: list[str] | None = None) -> int:
     display = DisplayCoordinator()
     client = OCRClient(config.base_url, config.model_name)
     try:
-        outcomes = run_documents(
+        outcomes = _run(
             candidates,
-            lambda path: _convert_document(
-                path,
-                client,
-                display,
-                page_selection,
-                config.model_name,
-                args.bbox or args.bbox_keep,
-                args.bbox_keep,
-            ),
+            client,
+            display,
+            page_selection,
+            config.model_name,
+            args.bbox or args.bbox_keep,
+            args.bbox_keep,
             args.jobs,
         )
     finally:
@@ -209,178 +205,239 @@ def main(argv: list[str] | None = None) -> int:
     return exit_code_for(outcomes)
 
 
-def _convert_document(
-    path: Path,
+@dataclass(frozen=True)
+class _PagePayload:
+    """A page task's result: the OCR outcome plus the raster when grounding."""
+
+    result: PageResult
+    raster: bytes | None
+
+
+@dataclass
+class _Plan:
+    """One candidate's page list, or a pre-computed failure outcome."""
+
+    path: Path
+    pages: list[int]
+    outcome: DocumentOutcome | None = None
+
+
+def _run(
+    candidates: list[Path],
     client: OCRClient,
     display: DisplayCoordinator,
-    page_selection: PageSelection | None = None,
-    model_name: str = "",
-    bbox: bool = False,
-    keep_labels: bool = False,
-) -> DocumentOutcome:
-    """Convert one document; never prints, returns the outcome (M5, M8)."""
+    page_selection: PageSelection | None,
+    model_name: str,
+    bbox: bool,
+    keep_labels: bool,
+    jobs: int,
+) -> list[DocumentOutcome]:
+    plans = [_plan(candidate, page_selection, display) for candidate in candidates]
+    assemblers = [
+        _Assembler(plan, display, model_name, page_selection, bbox, keep_labels)
+        for plan in plans
+    ]
+    positions = [0] * len(plans)
+
+    def consume(plan_index: int, result: DispatchPageResult[_PagePayload]) -> None:
+        plan = plans[plan_index]
+        page_no = plan.pages[positions[plan_index]]
+        positions[plan_index] += 1
+        assemblers[plan_index].consume(page_no, result)
+
+    run_plans(
+        [
+            [_page_task(plan, page_no, client, bbox) for page_no in plan.pages]
+            for plan in plans
+        ],
+        jobs,
+        consume,
+    )
+    return [
+        plan.outcome if plan.outcome is not None else assembler.finish()
+        for plan, assembler in zip(plans, assemblers)
+    ]
+
+
+def _plan(
+    path: Path,
+    page_selection: PageSelection | None,
+    display: DisplayCoordinator,
+) -> _Plan:
     suffix = path.suffix.lower()
     if suffix == PDF_EXTENSION:
-        return _convert_pdf(
-            path, client, display, page_selection, model_name, bbox, keep_labels
-        )
+        try:
+            source = PdfSource(path)
+        except PdfSourceError as exc:
+            # Open failure (corrupt, encrypted, zero-page): the document
+            # fails before any output file is touched (M4).
+            return _Plan(
+                path,
+                [],
+                DocumentOutcome(
+                    label=str(path), status=DocumentStatus.FAILED, failure=str(exc)
+                ),
+            )
+        try:
+            selected = (
+                tuple(range(1, source.page_count + 1))
+                if page_selection is None
+                else page_selection.resolve(source.page_count)
+            )
+        except PageSelectionError as exc:
+            return _Plan(
+                path,
+                [],
+                DocumentOutcome(
+                    label=str(path), status=DocumentStatus.FAILED, failure=str(exc)
+                ),
+            )
+        finally:
+            source.close()
+        display.start(path, len(selected))
+        return _Plan(path, list(selected))
     if suffix in IMAGE_EXTENSIONS:
-        return _convert_image(path, client, display, model_name, bbox, keep_labels)
+        # An image counts as a single page (M6).
+        display.start(path, 1)
+        return _Plan(path, [1])
     # Unreachable through the CLI (plain paths validate, patterns filter),
     # but the isolation guarantee stays total.
-    return DocumentOutcome(
-        label=str(path),
-        status=DocumentStatus.FAILED,
-        failure=f"unsupported file type: {suffix or '(no extension)'}",
-    )
-
-
-def _convert_image(
-    path: Path,
-    client: OCRClient,
-    display: DisplayCoordinator,
-    model_name: str,
-    bbox: bool = False,
-    keep_labels: bool = False,
-) -> DocumentOutcome:
-    label = str(path)
-    try:
-        raster = normalize_image_to_png(path.read_bytes())
-    except (ImageError, OSError) as exc:
-        return DocumentOutcome(label=label, status=DocumentStatus.FAILED, failure=str(exc))
-
-    # An image counts as a single page (M6). The output file is only created
-    # once the OCR outcome is known, so a fatal failure leaves any pre-existing
-    # output file untouched (kickoff R6 semantics, per document).
-    display.start(path, 1)
-    try:
-        try:
-            result = client.ocr_image(
-                page=path.name, image_png=raster, grounding=bbox
-            )
-        except OCRAbortError as exc:
-            return DocumentOutcome(
-                label=label, status=DocumentStatus.FAILED, failure=str(exc)
-            )
-
-        warnings: list[str] = []
-        front_matter = render_front_matter(
-            path.name, model_name, datetime.now(), grounding=bbox
-        )
-        text = result.text
-        if bbox:
-            processed = FigureExtractor(
-                path, keep_labels=keep_labels
-            ).process_page(text, raster)
-            text = processed.text
-            warnings.extend(
-                f"{path.name}: {warning}" for warning in processed.warnings
-            )
-        with MarkdownOutput(derive_output_path(path), front_matter) as output:
-            if result.status is PageStatus.EMPTY:
-                warnings.append(f"empty OCR response for {path.name}")
-            elif result.status is PageStatus.TRUNCATED:
-                warnings.append(
-                    f"OCR response truncated for {path.name} "
-                    f"(generation limit reached)"
-                )
-            output.append_page(text)
-        display.tick(path)
-        status = DocumentStatus.PARTIAL if warnings else DocumentStatus.OK
-        return DocumentOutcome(label=label, status=status, warnings=tuple(warnings))
-    finally:
-        display.finish(path)
-
-
-def _convert_pdf(
-    path: Path,
-    client: OCRClient,
-    display: DisplayCoordinator,
-    page_selection: PageSelection | None = None,
-    model_name: str = "",
-    bbox: bool = False,
-    keep_labels: bool = False,
-) -> DocumentOutcome:
-    label = str(path)
-    try:
-        source = PdfSource(path)
-    except PdfSourceError as exc:
-        # Open failure (corrupt, encrypted, zero-page): the document fails
-        # before any output file is touched (M4).
-        return DocumentOutcome(label=label, status=DocumentStatus.FAILED, failure=str(exc))
-
-    # Bounds were already validated pre-flight; resolve again here so the
-    # iteration list is derived from the freshly opened document.
-    selected = (
-        tuple(range(1, source.page_count + 1))
-        if page_selection is None
-        else page_selection.resolve(source.page_count)
-    )
-    output_path = derive_output_path(path)
-    warnings: list[str] = []
-    failure: str | None = None
-    display.start(path, len(selected))
-    front_matter = render_front_matter(
-        path.name,
-        model_name,
-        datetime.now(),
-        pages=page_selection.to_spec() if page_selection is not None else None,
-        grounding=bbox,
-    )
-    extractor = FigureExtractor(path, keep_labels=keep_labels) if bbox else None
-    try:
-        with MarkdownOutput(output_path, front_matter, pdf_output=True) as output:
-            for page_no in selected:
-                index = page_no - 1
-                try:
-                    raster = source.render_page(index)
-                except RasterError as exc:
-                    output.append_pdf_page(page_no, "")
-                    warnings.append(
-                        f"page {page_no}: rasterization failed, skipping ({exc})"
-                    )
-                    display.tick(path)
-                    continue
-
-                try:
-                    result = client.ocr_image(
-                        page=str(page_no), image_png=raster, grounding=bbox
-                    )
-                except OCRAbortError as exc:
-                    # Document-level abort: pages already appended stay on disk
-                    # (kickoff R6, per document); the rest of the run continues
-                    # (M5).
-                    output.append_pdf_page(page_no, "")
-                    failure = str(exc)
-                    break
-
-                text = result.text
-                if extractor is not None:
-                    processed = extractor.process_page(text, raster)
-                    text = processed.text
-                    warnings.extend(
-                        f"page {page_no}: {warning}"
-                        for warning in processed.warnings
-                    )
-                if result.status is PageStatus.EMPTY:
-                    warnings.append(f"page {page_no}: empty OCR response")
-                elif result.status is PageStatus.TRUNCATED:
-                    warnings.append(
-                        f"page {page_no}: OCR response truncated "
-                        f"(generation limit reached)"
-                    )
-                output.append_pdf_page(page_no, text)
-                display.tick(path)
-    finally:
-        source.close()
-        display.finish(path)
-
-    if failure is not None:
-        return DocumentOutcome(
-            label=label,
+    return _Plan(
+        path,
+        [],
+        DocumentOutcome(
+            label=str(path),
             status=DocumentStatus.FAILED,
-            failure=failure,
-            warnings=tuple(warnings),
+            failure=f"unsupported file type: {suffix or '(no extension)'}",
+        ),
+    )
+
+
+def _page_task(plan: _Plan, page_no: int, client: OCRClient, grounding: bool):
+    """Build a page task: render + OCR only; no grounding, no writing."""
+    path = plan.path
+    if path.suffix.lower() == PDF_EXTENSION:
+
+        def task() -> _PagePayload:
+            source = PdfSource(path)
+            try:
+                raster = source.render_page(page_no - 1)
+            finally:
+                source.close()
+            result = client.ocr_image(
+                page=str(page_no), image_png=raster, grounding=grounding
+            )
+            return _PagePayload(result, raster if grounding else None)
+
+        return task
+
+    def task() -> _PagePayload:
+        raster = normalize_image_to_png(path.read_bytes())
+        result = client.ocr_image(
+            page=path.name, image_png=raster, grounding=grounding
         )
-    status = DocumentStatus.PARTIAL if warnings else DocumentStatus.OK
-    return DocumentOutcome(label=label, status=status, warnings=tuple(warnings))
+        return _PagePayload(result, raster if grounding else None)
+
+    return task
+
+
+class _Assembler:
+    """Writes one document's pages in document order as results arrive."""
+
+    def __init__(
+        self,
+        plan: _Plan,
+        display: DisplayCoordinator,
+        model_name: str,
+        page_selection: PageSelection | None,
+        bbox: bool,
+        keep_labels: bool,
+    ) -> None:
+        self._path = plan.path
+        self._is_pdf = plan.path.suffix.lower() == PDF_EXTENSION
+        self._display = display
+        self._warnings: list[str] = []
+        self._processed = 0
+        self._output: MarkdownOutput | None = None
+        self._extractor = (
+            FigureExtractor(plan.path, keep_labels=keep_labels) if bbox else None
+        )
+        self._front_matter = render_front_matter(
+            plan.path.name,
+            model_name,
+            datetime.now(),
+            pages=(
+                page_selection.to_spec()
+                if self._is_pdf and page_selection is not None
+                else None
+            ),
+            grounding=bbox,
+        )
+
+    def consume(
+        self, page_no: int, result: DispatchPageResult[_PagePayload]
+    ) -> None:
+        if isinstance(result, PageFailure):
+            self._warnings.append(self._label(page_no, result.diagnostic))
+            self._write(
+                page_no,
+                f"Failed to process page {page_no}: {result.diagnostic}",
+                processed=False,
+            )
+            return
+        payload = result.value
+        self._processed += 1
+        text = payload.result.text
+        if self._extractor is not None:
+            processed = self._extractor.process_page(text, payload.raster)
+            text = processed.text
+            self._warnings.extend(
+                self._label(page_no, warning) for warning in processed.warnings
+            )
+        if payload.result.status is PageStatus.EMPTY:
+            self._warnings.append(self._label(page_no, "empty OCR response"))
+        elif payload.result.status is PageStatus.TRUNCATED:
+            self._warnings.append(
+                self._label(
+                    page_no,
+                    "OCR response truncated (generation limit reached)",
+                )
+            )
+        self._write(page_no, text, processed=True)
+
+    def _label(self, page_no: int, message: str) -> str:
+        # PDFs warn by page number; standalone images by file name (M6).
+        return (
+            f"page {page_no}: {message}"
+            if self._is_pdf
+            else f"{self._path.name}: {message}"
+        )
+
+    def finish(self) -> DocumentOutcome:
+        if self._output is not None:
+            self._output.close()
+        self._display.finish(self._path)
+        if self._processed == 0:
+            return DocumentOutcome(
+                label=str(self._path),
+                status=DocumentStatus.FAILED,
+                failure=self._warnings[0] if self._warnings else "no pages processed",
+                warnings=tuple(self._warnings),
+            )
+        status = DocumentStatus.PARTIAL if self._warnings else DocumentStatus.OK
+        return DocumentOutcome(
+            label=str(self._path), status=status, warnings=tuple(self._warnings)
+        )
+
+    def _write(self, page_no: int, text: str, *, processed: bool) -> None:
+        if self._output is None:
+            self._output = MarkdownOutput(
+                derive_output_path(self._path),
+                self._front_matter,
+                pdf_output=self._is_pdf,
+            )
+        if self._is_pdf:
+            self._output.append_pdf_page(page_no, text, processed=processed)
+        else:
+            self._output.append_page(text, processed=processed)
+        self._display.tick(self._path)

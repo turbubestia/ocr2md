@@ -1,95 +1,117 @@
-"""Unit tests for the bounded parallel orchestrator (M3, M5)."""
+"""Unit tests for the bounded parallel page orchestrator (P1, P2, P11)."""
 
 from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 
-from ocr2md.dispatch import run_documents
-from ocr2md.report import DocumentOutcome, DocumentStatus
+from ocr2md.dispatch import PageFailure, PageSuccess, run_plans
 
 
-def ok_outcome(path: Path) -> DocumentOutcome:
-    return DocumentOutcome(label=str(path), status=DocumentStatus.OK)
-
-
-def test_concurrency_never_exceeds_jobs(tmp_path):
-    candidates = [tmp_path / f"doc-{i}.pdf" for i in range(6)]
+def test_concurrency_never_exceeds_jobs():
     lock = threading.Lock()
     state = {"in_flight": 0, "max_in_flight": 0}
 
-    def convert(path):
+    def task():
         with lock:
             state["in_flight"] += 1
             state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
         time.sleep(0.05)
         with lock:
             state["in_flight"] -= 1
-        return ok_outcome(path)
+        return "done"
 
-    outcomes = run_documents(candidates, convert, jobs=2)
+    consumed = []
+    run_plans([[task] * 6], jobs=2, consume=lambda i, r: consumed.append(r))
 
     assert state["max_in_flight"] <= 2
-    assert state["max_in_flight"] >= 2  # the pool really converts in parallel
-    assert len(outcomes) == 6
+    assert state["max_in_flight"] >= 2  # the pool really runs in parallel
+    assert consumed == [PageSuccess("done")] * 6
 
 
-def test_jobs_one_serializes(tmp_path):
-    candidates = [tmp_path / f"doc-{i}.pdf" for i in range(3)]
+def test_jobs_one_serializes():
     lock = threading.Lock()
     state = {"in_flight": 0, "max_in_flight": 0}
 
-    def convert(path):
+    def task():
         with lock:
             state["in_flight"] += 1
             state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
         time.sleep(0.02)
         with lock:
             state["in_flight"] -= 1
-        return ok_outcome(path)
+        return "done"
 
-    outcomes = run_documents(candidates, convert, jobs=1)
+    run_plans([[task] * 3], jobs=1, consume=lambda i, r: None)
 
     assert state["max_in_flight"] == 1
-    assert len(outcomes) == 3
 
 
-def test_outcomes_return_in_submission_order(tmp_path):
-    candidates = [tmp_path / f"doc-{letter}.pdf" for letter in "cab"]
-
-    outcomes = run_documents(candidates, ok_outcome, jobs=3)
-
-    assert [outcome.label for outcome in outcomes] == [
-        str(candidate) for candidate in candidates
-    ]
-
-
-def test_escaped_exception_becomes_failed_outcome_and_queue_survives(tmp_path):
-    candidates = [tmp_path / name for name in ["a.pdf", "b.pdf", "c.pdf"]]
+def test_short_documents_do_not_starve_pool():
+    # 1/1/1/10 pages with jobs=4: the pool must reach 4 in flight.
     lock = threading.Lock()
-    attempted: list[str] = []
+    state = {"in_flight": 0, "max_in_flight": 0}
 
-    def convert(path):
+    def task():
         with lock:
-            attempted.append(path.name)
-        if path.name == "b.pdf":
-            raise RuntimeError("boom")
-        return ok_outcome(path)
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        time.sleep(0.05)
+        with lock:
+            state["in_flight"] -= 1
+        return "done"
 
-    outcomes = run_documents(candidates, convert, jobs=3)
+    plans = [[task], [task], [task], [task] * 10]
+    run_plans(plans, jobs=4, consume=lambda i, r: None)
 
-    # The queue was not aborted: every candidate was attempted (M5).
-    assert sorted(attempted) == ["a.pdf", "b.pdf", "c.pdf"]
-    by_label = {outcome.label: outcome for outcome in outcomes}
-    assert by_label[str(candidates[0])].status is DocumentStatus.OK
-    assert by_label[str(candidates[2])].status is DocumentStatus.OK
-    failed = by_label[str(candidates[1])]
-    assert failed.status is DocumentStatus.FAILED
-    assert "boom" in (failed.failure or "")
+    assert state["max_in_flight"] == 4
 
 
-def test_empty_candidate_list_returns_no_outcomes(tmp_path):
-    outcomes = run_documents([], ok_outcome, jobs=4)
+def test_consumption_is_in_document_order_despite_completion_order():
+    def slow():
+        time.sleep(0.1)
+        return "first"
 
-    assert outcomes == []
+    def fast():
+        return "second"
+
+    consumed = []
+    run_plans([[slow, fast]], jobs=2, consume=lambda i, r: consumed.append(r.value))
+
+    assert consumed == ["first", "second"]
+
+
+def test_consumption_groups_by_plan_in_candidate_order():
+    consumed = []
+    run_plans(
+        [[lambda: "a1", lambda: "a2"], [lambda: "b1"]],
+        jobs=2,
+        consume=lambda i, r: consumed.append((i, r.value)),
+    )
+
+    assert consumed == [(0, "a1"), (0, "a2"), (1, "b1")]
+
+
+def test_escaped_exception_becomes_page_failure_and_queue_survives():
+    def boom():
+        raise RuntimeError("boom")
+
+    consumed = []
+    run_plans(
+        [[lambda: "ok", boom, lambda: "also ok"]],
+        jobs=3,
+        consume=lambda i, r: consumed.append(r),
+    )
+
+    assert consumed[0] == PageSuccess("ok")
+    assert isinstance(consumed[1], PageFailure)
+    assert "boom" in consumed[1].diagnostic
+    assert consumed[2] == PageSuccess("also ok")
+
+
+def test_empty_plans_consume_nothing():
+    consumed = []
+    run_plans([], jobs=4, consume=lambda i, r: consumed.append(r))
+    run_plans([[], []], jobs=4, consume=lambda i, r: consumed.append(r))
+
+    assert consumed == []

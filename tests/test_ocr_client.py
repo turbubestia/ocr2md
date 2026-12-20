@@ -84,6 +84,19 @@ def test_connection_failure_is_fatal_with_base_url(monkeypatch):
     with pytest.raises(OCRAbortError) as exc_info:
         make_client().ocr_image("1", b"png-bytes")
     assert BASE_URL in str(exc_info.value)
+    assert "Connection refused" in str(exc_info.value)
+
+
+def test_dropped_connection_surfaces_underlying_cause(monkeypatch):
+    def handler(request):
+        raise httpx2.RemoteProtocolError("Server disconnected without sending a response")
+
+    install_mock_server(monkeypatch, handler)
+
+    with pytest.raises(OCRAbortError) as exc_info:
+        make_client().ocr_image("1", b"png-bytes")
+    assert BASE_URL in str(exc_info.value)
+    assert "Server disconnected without sending a response" in str(exc_info.value)
 
 
 def test_custom_target_is_used(monkeypatch):

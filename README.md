@@ -71,7 +71,7 @@ ocr2md report.pdf
 
 | Option | Description |
 |---|---|
-| `-j, --jobs N` | Maximum number of documents converted concurrently (default: `4`). |
+| `-j, --jobs N` | Maximum number of pages converted concurrently across all documents (default: `4`). |
 | `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
 | `--bbox` | Use the model's grounding prompt and extract `image` and `chart` regions as PNG figures. Each figure is cropped from the page raster and saved in a subfolder named after the input file's stem (e.g. `report/figure-1.png`); `image` figures link with the model's description as alt text, while `chart` figures link with empty alt text and the model's HTML table is kept. All other grounding labels are stripped, keeping only their content; malformed bounding boxes produce warnings. The mode is recorded in the output's front matter as `grounding: true`. |
 | `--bbox-keep` | Like `--bbox`, but keeps all grounding labels verbatim in the Markdown instead of stripping them. Mutually exclusive with `--bbox`. |
@@ -94,7 +94,7 @@ Convert only pages 1, 2, 3, 7–10, and 15 of a PDF:
 ocr2md --pages '1,2,3,7-10,15' my-document.pdf
 ```
 
-Convert every PDF in a directory with two workers:
+Convert every PDF in a directory with two concurrent page conversions:
 
 ```powershell
 ocr2md -j 2 'doc-*.pdf'

@@ -1,47 +1,63 @@
-"""Bounded parallel orchestration over documents (M3, M5).
+"""Bounded parallel orchestration over pages (P1, P2, P11).
 
-Submits candidates in order to a thread pool of at most ``jobs`` workers, so
-never more than ``jobs`` documents convert at the same time. A converter that
-raises an unexpected exception still yields a failed outcome and never aborts
-the remaining queue (M5 isolation guarantee at the runner level).
+All page tasks of all documents are submitted up front to a single thread
+pool of at most ``jobs`` workers, so the pool stays saturated regardless of
+how pages are distributed across documents. Results are consumed per
+document in page order while the pool is still running. A page task that
+raises an unexpected exception becomes a page failure and never aborts the
+remaining queue.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from dataclasses import dataclass
+from typing import Generic, TypeVar
 
-from .report import DocumentOutcome, DocumentStatus
-
-Converter = Callable[[Path], DocumentOutcome]
+T = TypeVar("T")
 
 
-def run_documents(
-    candidates: Sequence[Path], convert: Converter, jobs: int
-) -> list[DocumentOutcome]:
-    """Convert ``candidates`` with at most ``jobs`` concurrent conversions.
+@dataclass(frozen=True)
+class PageSuccess(Generic[T]):
+    """A page task completed; ``value`` is its payload."""
 
-    ``jobs`` must be ≥ 1 (the CLI validates). Outcomes are returned in
-    submission order; completion order inside the pool is non-deterministic by
-    design and the summary sorts by label regardless (M8).
+    value: T
+
+
+@dataclass(frozen=True)
+class PageFailure:
+    """A page task failed; ``diagnostic`` describes why."""
+
+    diagnostic: str
+
+
+PageResult = PageSuccess[T] | PageFailure
+PageTask = Callable[[], T]
+Consumer = Callable[[int, PageResult[T]], None]
+
+
+def run_plans(
+    plans: Sequence[Sequence[PageTask[T]]], jobs: int, consume: Consumer[T]
+) -> None:
+    """Run every page task in ``plans`` with at most ``jobs`` concurrent tasks.
+
+    ``jobs`` must be ≥ 1 (the CLI validates). All tasks are submitted up
+    front in plan order; ``consume`` is then invoked per document in page
+    order as each result becomes ready, so consumers see pages in document
+    order even when tasks complete out of order.
     """
-    outcomes: list[DocumentOutcome] = []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [
-            pool.submit(_convert_one, candidate, convert) for candidate in candidates
+        futures_per_plan = [
+            [pool.submit(_run_one, task) for task in plan] for plan in plans
         ]
-        for future in futures:
-            outcomes.append(future.result())
-    return outcomes
+        for plan_index, futures in enumerate(futures_per_plan):
+            for future in futures:
+                consume(plan_index, future.result())
 
 
-def _convert_one(candidate: Path, convert: Converter) -> DocumentOutcome:
+def _run_one(task: PageTask[T]) -> PageResult[T]:
     try:
-        return convert(candidate)
-    except Exception as exc:  # an escaped failure must not kill the queue (M5)
-        return DocumentOutcome(
-            label=str(candidate),
-            status=DocumentStatus.FAILED,
-            failure=str(exc) or repr(exc),
-        )
+        return PageSuccess(task())
+    except Exception as exc:  # an escaped failure must not kill the queue
+        return PageFailure(str(exc) or repr(exc))

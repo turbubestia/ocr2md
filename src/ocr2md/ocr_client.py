@@ -86,7 +86,8 @@ class OCRClient:
             )
         except openai.APIConnectionError as exc:
             raise OCRAbortError(
-                f"cannot reach the OCR server at {self._base_url}: {exc}"
+                f"cannot reach the OCR server at {self._base_url}: "
+                f"{_connection_detail(exc)}"
             ) from exc
         except openai.APIError as exc:
             raise OCRAbortError(f"OCR request failed: {exc}") from exc
@@ -100,3 +101,17 @@ class OCRClient:
         else:
             status = PageStatus.SUCCESS
         return PageResult(page=page, text=text, status=status)
+
+
+def _connection_detail(exc: openai.APIConnectionError) -> str:
+    """Unwrap the httpx cause behind a bare ``Connection error.`` message.
+
+    The SDK's message hides whether the server was unreachable or dropped
+    the connection mid-request; the chained cause distinguishes them.
+    """
+    cause = exc.__cause__
+    while cause is not None:
+        if str(cause):
+            return str(cause)
+        cause = cause.__cause__
+    return str(exc)

@@ -1,9 +1,11 @@
 """Markdown output assembly (R3, R5, R6).
 
-Derives the output path from the input and truncates the output at run start.
-PDF output uses numbered HTML page-break markers; generic page appends retain
-the ``---`` separator. Appends are flushed as they happen, so pages already
-written remain on disk if a later page aborts the run.
+Derives the output path from the input and creates the output lazily on the
+first processed page, so a document with no processed page leaves any
+pre-existing output untouched. PDF output uses numbered HTML page-break
+markers; generic page appends retain the ``---`` separator. Appends are
+flushed as they happen, so pages already written remain on disk if a later
+page fails.
 """
 
 from __future__ import annotations
@@ -77,39 +79,56 @@ def render_front_matter(
 
 
 class MarkdownOutput:
-    """Incrementally-written Markdown output for one conversion run."""
+    """Incrementally-written Markdown output for one conversion run.
+
+    The file is created lazily on the first processed page: failed pages
+    arriving before it are buffered in memory and written in order once the
+    file opens. A writer that only receives failed pages never creates the
+    file, leaving any pre-existing output untouched.
+    """
 
     def __init__(
         self, path: Path, front_matter: str = "", *, pdf_output: bool = False
     ) -> None:
         self._path = path
         self._pdf_output = pdf_output
-        # Opening in "w" truncates any pre-existing output unconditionally (R6).
-        self._handle = path.open("w", encoding="utf-8", newline="\n")
-        if front_matter:
-            self._handle.write(front_matter)
-        if pdf_output:
-            self._handle.write(PDF_PAGE_BREAK_STYLE)
+        self._front_matter = front_matter
+        self._handle: object | None = None
+        self._pending: list[tuple[int | None, str]] = []
         self._pages_written = 0
 
     @property
     def path(self) -> Path:
         return self._path
 
-    def append_page(self, text: str) -> None:
-        """Append one completed page's text, then flush it to disk (R6)."""
+    def append_page(self, text: str, *, processed: bool = True) -> None:
+        """Append one page's text, then flush it to disk (R6).
+
+        ``processed`` marks a page that produced an OCR result; failed pages
+        are buffered until the first processed page opens the file.
+        """
+        if not processed and self._handle is None:
+            self._pending.append((None, text))
+            return
+        self._open()
         if self._pages_written:
             self._handle.write(PAGE_SEPARATOR)
         self._handle.write(text)
         self._flush()
         self._pages_written += 1
 
-    def append_pdf_page(self, page_number: int, text: str) -> None:
+    def append_pdf_page(
+        self, page_number: int, text: str, *, processed: bool = True
+    ) -> None:
         """Append PDF page text, retaining its source page number on failure."""
         if not self._pdf_output:
             raise RuntimeError("PDF page output requires pdf_output=True")
         if page_number < 1:
             raise ValueError("page_number must be at least 1")
+        if not processed and self._handle is None:
+            self._pending.append((page_number, text))
+            return
+        self._open()
         if page_number > 1:
             self._handle.write(
                 f'\n\n<div class="page-break">page {page_number}</div>\n\n'
@@ -117,12 +136,38 @@ class MarkdownOutput:
         self._handle.write(text)
         self._flush()
 
+    def _open(self) -> None:
+        if self._handle is not None:
+            return
+        # Opening in "w" truncates any pre-existing output (R6).
+        self._handle = self._path.open("w", encoding="utf-8", newline="\n")
+        if self._front_matter:
+            self._handle.write(self._front_matter)
+        if self._pdf_output:
+            self._handle.write(PDF_PAGE_BREAK_STYLE)
+        pending, self._pending = self._pending, []
+        for page_number, text in pending:
+            if page_number is None:
+                if self._pages_written:
+                    self._handle.write(PAGE_SEPARATOR)
+                self._handle.write(text)
+                self._pages_written += 1
+            else:
+                if page_number > 1:
+                    self._handle.write(
+                        f'\n\n<div class="page-break">page {page_number}</div>\n\n'
+                    )
+                self._handle.write(text)
+        self._flush()
+
     def _flush(self) -> None:
         self._handle.flush()
         os.fsync(self._handle.fileno())
 
     def close(self) -> None:
-        self._handle.close()
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
 
     def __enter__(self) -> MarkdownOutput:
         return self
