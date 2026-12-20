@@ -279,12 +279,13 @@ def _convert_pdf(
         pages=page_selection.to_spec() if page_selection is not None else None,
     )
     try:
-        with MarkdownOutput(output_path, front_matter) as output:
+        with MarkdownOutput(output_path, front_matter, pdf_output=True) as output:
             for page_no in selected:
                 index = page_no - 1
                 try:
                     raster = source.render_page(index)
                 except RasterError as exc:
+                    output.append_pdf_page(page_no, "")
                     warnings.append(
                         f"page {page_no}: rasterization failed, skipping ({exc})"
                     )
@@ -297,6 +298,7 @@ def _convert_pdf(
                     # Document-level abort: pages already appended stay on disk
                     # (kickoff R6, per document); the rest of the run continues
                     # (M5).
+                    output.append_pdf_page(page_no, "")
                     failure = str(exc)
                     break
 
@@ -307,7 +309,7 @@ def _convert_pdf(
                         f"page {page_no}: OCR response truncated "
                         f"(generation limit reached)"
                     )
-                output.append_page(result.text)
+                output.append_pdf_page(page_no, result.text)
                 display.tick(path)
     finally:
         source.close()

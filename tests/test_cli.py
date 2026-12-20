@@ -156,7 +156,10 @@ def test_image_empty_response_warns_but_succeeds_with_empty_md(monkeypatch, tmp_
 
     output = tmp_path / "scan - ocr.md"
     assert output.exists()
-    assert output.read_text(encoding="utf-8").endswith("---\n\n")
+    content = output.read_text(encoding="utf-8")
+    assert content.endswith("---\n\n")
+    assert "<style>" not in content
+    assert '<div class="page-break">' not in content
     captured = capsys.readouterr()
     assert "warning" in captured.err
     assert captured.out == (
@@ -197,7 +200,7 @@ def test_unreachable_server_names_base_url_and_exits_nonzero(monkeypatch, tmp_pa
 # --- R5/R6/R8: PDF conversion, partial output, progress ---------------------------
 
 
-def test_pdf_converts_pages_in_order_with_separators_and_progress(monkeypatch, tmp_path, capsys):
+def test_pdf_converts_pages_in_order_with_markers_and_progress(monkeypatch, tmp_path, capsys):
     texts = iter(["# One", "# Two", "# Three"])
     install_mock_server(monkeypatch, lambda req: chat_completion(next(texts)))
     pdf_path = tmp_path / "doc.pdf"
@@ -207,8 +210,12 @@ def test_pdf_converts_pages_in_order_with_separators_and_progress(monkeypatch, t
 
     output = tmp_path / "doc - ocr.md"
     content = output.read_text(encoding="utf-8")
-    assert content.endswith("# One\n\n---\n\n# Two\n\n---\n\n# Three")
+    assert content.endswith(
+        '# One\n\n<div class="page-break">page 2</div>\n\n'
+        '# Two\n\n<div class="page-break">page 3</div>\n\n# Three'
+    )
     assert content.startswith("---\n")
+    assert content.count("<style>") == 1
     assert "source: doc.pdf" in content
     assert "model: LightOnOCR-3-0.8B" in content
     assert "converted: " in content
@@ -236,8 +243,10 @@ def test_pdf_mid_run_api_error_aborts_but_keeps_completed_pages(monkeypatch, tmp
 
     assert run([pdf_path]) != 0
 
-    # Page 1 survived the abort; page 3 was never requested (R6, R7).
-    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith("# One")
+    # Page 1 and the failed page's marker survive the abort; page 3 was never requested.
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
+        '# One\n\n<div class="page-break">page 2</div>\n\n'
+    )
     assert call_count["n"] == 2
     assert "http://127.0.0.1:8080" in capsys.readouterr().err
 
@@ -260,7 +269,8 @@ def test_pdf_raster_failure_warns_skips_and_continues(monkeypatch, tmp_path, cap
     assert run([pdf_path]) == 0
 
     assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
-        "# One\n\n---\n\n# Three"
+        '# One\n\n<div class="page-break">page 2</div>\n\n\n\n'
+        '<div class="page-break">page 3</div>\n\n# Three'
     )
     captured = capsys.readouterr()
     assert "page 2" in captured.err
@@ -279,7 +289,8 @@ def test_pdf_empty_page_response_warns_and_continues(monkeypatch, tmp_path, caps
     assert run([pdf_path]) == 0
 
     assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
-        "# One\n\n---\n\n\n\n---\n\n# Three"
+        '# One\n\n<div class="page-break">page 2</div>\n\n\n\n'
+        '<div class="page-break">page 3</div>\n\n# Three'
     )
     assert "page 2" in capsys.readouterr().err
 
@@ -325,7 +336,9 @@ def test_pages_subset_converts_only_selected_pages(monkeypatch, tmp_path, capsys
 
     assert len(captured) == 2  # page 2 never requested
     content = (tmp_path / "doc - ocr.md").read_text(encoding="utf-8")
-    assert content.endswith("# One\n\n---\n\n# Three")
+    assert content.endswith(
+        '# One\n\n<div class="page-break">page 3</div>\n\n# Three'
+    )
     assert "pages: 1,3" in content
     assert re.search(r"\b2/2\b", capsys.readouterr().err)
 
@@ -340,7 +353,7 @@ def test_pages_range_converts_only_range(monkeypatch, tmp_path):
 
     assert len(captured) == 2
     assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
-        "# Two\n\n---\n\n# Three"
+        '# Two\n\n<div class="page-break">page 3</div>\n\n# Three'
     )
 
 
@@ -353,7 +366,7 @@ def test_pages_unsorted_input_converts_in_document_order(monkeypatch, tmp_path):
     assert run(["--pages", "3,1", pdf_path]) == 0
 
     assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith(
-        "# One\n\n---\n\n# Three"
+        '# One\n\n<div class="page-break">page 3</div>\n\n# Three'
     )
 
 
@@ -594,10 +607,12 @@ def test_failed_pdf_keeps_partial_pages_while_sibling_completes(
     exit_code = run([str(tmp_path / "doc-*.pdf")])
 
     assert exit_code != 0
-    # The failed document keeps the page completed before the abort (M4/R6).
-    assert (tmp_path / "doc-a - ocr.md").read_text(encoding="utf-8").endswith("# A1")
+    # The failed document keeps page 1 and page 2's marker before the abort.
+    assert (tmp_path / "doc-a - ocr.md").read_text(encoding="utf-8").endswith(
+        '# A1\n\n<div class="page-break">page 2</div>\n\n'
+    )
     assert (tmp_path / "doc-b - ocr.md").read_text(encoding="utf-8").endswith(
-        "# B\n\n---\n\n# B"
+        '# B\n\n<div class="page-break">page 2</div>\n\n# B'
     )
     captured = capsys.readouterr()
     assert captured.out == (

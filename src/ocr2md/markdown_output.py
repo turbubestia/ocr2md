@@ -1,9 +1,9 @@
 """Markdown output assembly (R3, R5, R6).
 
-Derives the output path from the input, truncates the output at run start, and
-appends each completed page's text with a ``---`` separator between consecutive
-pages. Appends are flushed as they happen, so pages already written remain on
-disk if a later page aborts the run.
+Derives the output path from the input and truncates the output at run start.
+PDF output uses numbered HTML page-break markers; generic page appends retain
+the ``---`` separator. Appends are flushed as they happen, so pages already
+written remain on disk if a later page aborts the run.
 """
 
 from __future__ import annotations
@@ -14,6 +14,28 @@ from pathlib import Path
 
 PAGE_SEPARATOR = "\n\n---\n\n"
 OUTPUT_SUFFIX = " - ocr.md"
+PDF_PAGE_BREAK_STYLE = """<style>
+  .page-break {
+    display: flex;
+    align-items: center;
+    text-align: center;
+    color: #888;
+    font-size: 0.85em;
+    margin: 2em 0;
+    page-break-before: always;
+    break-before: page;
+  }
+  .page-break::before,
+  .page-break::after {
+    content: "";
+    flex: 1;
+    border-bottom: 1px solid #ccc;
+  }
+  .page-break::before { margin-right: 1em; }
+  .page-break::after { margin-left: 1em; }
+</style>
+
+"""
 
 
 def derive_output_path(input_path: Path) -> Path:
@@ -52,12 +74,17 @@ def render_front_matter(
 class MarkdownOutput:
     """Incrementally-written Markdown output for one conversion run."""
 
-    def __init__(self, path: Path, front_matter: str = "") -> None:
+    def __init__(
+        self, path: Path, front_matter: str = "", *, pdf_output: bool = False
+    ) -> None:
         self._path = path
+        self._pdf_output = pdf_output
         # Opening in "w" truncates any pre-existing output unconditionally (R6).
         self._handle = path.open("w", encoding="utf-8", newline="\n")
         if front_matter:
             self._handle.write(front_matter)
+        if pdf_output:
+            self._handle.write(PDF_PAGE_BREAK_STYLE)
         self._pages_written = 0
 
     @property
@@ -69,9 +96,25 @@ class MarkdownOutput:
         if self._pages_written:
             self._handle.write(PAGE_SEPARATOR)
         self._handle.write(text)
+        self._flush()
+        self._pages_written += 1
+
+    def append_pdf_page(self, page_number: int, text: str) -> None:
+        """Append PDF page text, retaining its source page number on failure."""
+        if not self._pdf_output:
+            raise RuntimeError("PDF page output requires pdf_output=True")
+        if page_number < 1:
+            raise ValueError("page_number must be at least 1")
+        if page_number > 1:
+            self._handle.write(
+                f'\n\n<div class="page-break">page {page_number}</div>\n\n'
+            )
+        self._handle.write(text)
+        self._flush()
+
+    def _flush(self) -> None:
         self._handle.flush()
         os.fsync(self._handle.fileno())
-        self._pages_written += 1
 
     def close(self) -> None:
         self._handle.close()

@@ -84,6 +84,46 @@ def test_pages_are_separated_by_rule(tmp_path):
     assert output_path.read_text(encoding="utf-8") == "# One\n\n---\n\n# Two\n\n---\n\n# Three"
 
 
+def test_pdf_pages_use_numbered_markers_and_preserve_text(tmp_path):
+    from datetime import datetime
+
+    from ocr2md.markdown_output import PDF_PAGE_BREAK_STYLE, render_front_matter
+
+    output_path = tmp_path / "doc.md"
+    front_matter = render_front_matter(
+        "doc.pdf", "model", datetime(2026, 12, 12, 21, 30, 0)
+    )
+
+    with MarkdownOutput(output_path, front_matter, pdf_output=True) as writer:
+        writer.append_pdf_page(1, "# One")
+        writer.append_pdf_page(2, "Recognized text\n---\ncontinued")
+        writer.append_pdf_page(5, "# Five")
+
+    content = output_path.read_text(encoding="utf-8")
+    assert content.startswith(front_matter + PDF_PAGE_BREAK_STYLE)
+    assert content.count("<style>") == 1
+    assert content.count('<div class="page-break">') == 2
+    assert (
+        '# One\n\n<div class="page-break">page 2</div>\n\n'
+        'Recognized text\n---\ncontinued'
+        in content
+    )
+    assert (
+        'continued\n\n<div class="page-break">page 5</div>\n\n# Five' in content
+    )
+
+
+def test_pdf_page_marker_is_written_without_recognized_text(tmp_path):
+    output_path = tmp_path / "doc.md"
+
+    with MarkdownOutput(output_path, pdf_output=True) as writer:
+        writer.append_pdf_page(1, "# One")
+        writer.append_pdf_page(2, "")
+
+    content = output_path.read_text(encoding="utf-8")
+    assert content.endswith("# One\n\n<div class=\"page-break\">page 2</div>\n\n")
+
+
 def test_pages_are_flushed_incrementally_so_partial_output_survives(tmp_path):
     output_path = tmp_path / "doc.md"
 

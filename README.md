@@ -6,7 +6,8 @@ Convert PDF and image files to Markdown using a local OCR server.
 sends it to a locally running [llama.cpp](https://github.com/ggml-org/llama.cpp)
 server hosting the `LightOnOCR-3-0.8B` model. The recognized text is written
 to a Markdown file next to the input, with YAML front matter recording the
-source file, model, and conversion time, and `---` separators between pages.
+source file, model, and conversion time. PDF output includes styled,
+page-numbered HTML markers between pages; image output remains plain Markdown.
 
 It is meant for turning scanned documents, screenshots, and image-based PDFs
 into plain Markdown that can be read, searched, or fed to other tools — without
@@ -117,8 +118,9 @@ ocr2md --model-url http://192.168.1.147:8080 --model-name LightOnOCR-3-0.8B repo
   aborts the run; a valid flag overrides a bad stored value for that field.
 - A failed document does not stop the others. The exit code is `0` when every
   document converted (warnings are not failures) and `1` otherwise.
-- Pages that fail to rasterize, or return an empty OCR response, are skipped
-  with a warning and the document is marked partial.
+- PDF pages that fail to rasterize or return an empty OCR response retain their
+  page-break marker, are skipped for OCR text, and produce a warning; the
+  document is marked partial.
 - If the OCR server is unreachable, the run fails with an error naming the
   server URL. Pages already written stay on disk.
 - `--pages` is validated before any conversion: malformed specs, selections
