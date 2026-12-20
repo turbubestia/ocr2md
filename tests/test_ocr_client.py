@@ -6,13 +6,20 @@ import httpx2
 import pytest
 
 from conftest import chat_completion, install_mock_server, request_body
-from ocr2md.ocr_client import BASE_URL, MODEL_ID, OCRAbortError, OCRClient, PageStatus
+from ocr2md.ocr_client import OCRAbortError, OCRClient, PageStatus
+
+BASE_URL = "http://127.0.0.1:8080"
+MODEL_ID = "LightOnOCR-3-0.8B"
+
+
+def make_client(base_url=BASE_URL, model_name=MODEL_ID):
+    return OCRClient(base_url, model_name)
 
 
 def test_success_returns_text(monkeypatch):
     captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Hello"))
 
-    result = OCRClient().ocr_image("1", b"png-bytes")
+    result = make_client().ocr_image("1", b"png-bytes")
 
     assert result.status is PageStatus.SUCCESS
     assert result.text == "# Hello"
@@ -23,7 +30,7 @@ def test_success_returns_text(monkeypatch):
 def test_request_shape_is_image_only_with_fixed_target(monkeypatch):
     captured = install_mock_server(monkeypatch, lambda req: chat_completion("ok"))
 
-    OCRClient().ocr_image("scan.png", b"png-bytes")
+    make_client().ocr_image("scan.png", b"png-bytes")
 
     request = captured[0]
     assert str(request.url) == f"{BASE_URL}/chat/completions"
@@ -40,7 +47,7 @@ def test_request_shape_is_image_only_with_fixed_target(monkeypatch):
 def test_empty_response_is_warn_status(monkeypatch):
     install_mock_server(monkeypatch, lambda req: chat_completion(""))
 
-    result = OCRClient().ocr_image("1", b"png-bytes")
+    result = make_client().ocr_image("1", b"png-bytes")
 
     assert result.status is PageStatus.EMPTY
     assert result.text == ""
@@ -53,8 +60,31 @@ def test_connection_failure_is_fatal_with_base_url(monkeypatch):
     install_mock_server(monkeypatch, handler)
 
     with pytest.raises(OCRAbortError) as exc_info:
-        OCRClient().ocr_image("1", b"png-bytes")
+        make_client().ocr_image("1", b"png-bytes")
     assert BASE_URL in str(exc_info.value)
+
+
+def test_custom_target_is_used(monkeypatch):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("ok"))
+
+    make_client("http://192.168.1.147:8080", "Custom-1.0").ocr_image(
+        "scan.png", b"png-bytes"
+    )
+
+    request = captured[0]
+    assert str(request.url) == "http://192.168.1.147:8080/chat/completions"
+    assert request_body(request)["model"] == "Custom-1.0"
+
+
+def test_connection_failure_names_custom_url(monkeypatch):
+    def handler(request):
+        raise httpx2.ConnectError("Connection refused")
+
+    install_mock_server(monkeypatch, handler)
+
+    with pytest.raises(OCRAbortError) as exc_info:
+        make_client("http://192.168.1.147:8080").ocr_image("1", b"png-bytes")
+    assert "http://192.168.1.147:8080" in str(exc_info.value)
 
 
 def test_api_error_is_fatal(monkeypatch):
@@ -64,11 +94,11 @@ def test_api_error_is_fatal(monkeypatch):
     install_mock_server(monkeypatch, handler)
 
     with pytest.raises(OCRAbortError):
-        OCRClient().ocr_image("1", b"png-bytes")
+        make_client().ocr_image("1", b"png-bytes")
 
 
 def test_client_disables_retries(monkeypatch):
     install_mock_server(monkeypatch, lambda req: chat_completion("ok"))
 
-    client = OCRClient()
+    client = make_client()
     assert client._client.max_retries == 0  # noqa: SLF001 — R10 guarantee

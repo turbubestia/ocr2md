@@ -23,8 +23,9 @@ from .expand import (
     is_pattern,
 )
 from .markdown_output import MarkdownOutput, derive_output_path, render_front_matter
-from .ocr_client import MODEL_ID, OCRClient, OCRAbortError, PageStatus
+from .ocr_client import OCRClient, OCRAbortError, PageStatus
 from .page_selection import PageSelection, PageSelectionError, parse_page_selection
+from .settings import ModelConfig, SettingsError, resolve_config, save_config
 from .pdf_source import (
     ImageError,
     PdfSource,
@@ -69,6 +70,24 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--model-url",
+        metavar="URL",
+        default=None,
+        help=(
+            "base URL of the OCR server (default: saved setting, or "
+            "http://127.0.0.1:8080)"
+        ),
+    )
+    parser.add_argument(
+        "--model-name",
+        metavar="NAME",
+        default=None,
+        help=(
+            "model name served by the OCR server (default: saved setting, or "
+            "LightOnOCR-3-0.8B)"
+        ),
+    )
+    parser.add_argument(
         "file",
         help="PDF or image file, or a wildcard pattern such as doc-pages*.pdf",
     )
@@ -85,6 +104,12 @@ def main(argv: list[str] | None = None) -> int:
         except PageSelectionError as exc:
             _fail(str(exc))
             return 1
+
+    try:
+        config = resolve_config(args.model_url, args.model_name)
+    except SettingsError as exc:
+        _fail(str(exc))
+        return 1
 
     # Pattern mode activates only when wildcard characters are present (M1);
     # plain paths keep the unchanged single-file validation and error messages.
@@ -131,12 +156,24 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             source.close()
 
+    if args.model_url is not None or args.model_name is not None:
+        try:
+            save_config(config)
+        except SettingsError as exc:
+            _fail(str(exc))
+            return 1
+
+    print(f"OCR server: {config.base_url}")
+    print(f"OCR model: {config.model_name}")
+
     display = DisplayCoordinator()
-    client = OCRClient()
+    client = OCRClient(config.base_url, config.model_name)
     try:
         outcomes = run_documents(
             candidates,
-            lambda path: _convert_document(path, client, display, page_selection),
+            lambda path: _convert_document(
+                path, client, display, page_selection, config.model_name
+            ),
             args.jobs,
         )
     finally:
@@ -153,13 +190,14 @@ def _convert_document(
     client: OCRClient,
     display: DisplayCoordinator,
     page_selection: PageSelection | None = None,
+    model_name: str = "",
 ) -> DocumentOutcome:
     """Convert one document; never prints, returns the outcome (M5, M8)."""
     suffix = path.suffix.lower()
     if suffix == PDF_EXTENSION:
-        return _convert_pdf(path, client, display, page_selection)
+        return _convert_pdf(path, client, display, page_selection, model_name)
     if suffix in IMAGE_EXTENSIONS:
-        return _convert_image(path, client, display)
+        return _convert_image(path, client, display, model_name)
     # Unreachable through the CLI (plain paths validate, patterns filter),
     # but the isolation guarantee stays total.
     return DocumentOutcome(
@@ -170,7 +208,7 @@ def _convert_document(
 
 
 def _convert_image(
-    path: Path, client: OCRClient, display: DisplayCoordinator
+    path: Path, client: OCRClient, display: DisplayCoordinator, model_name: str
 ) -> DocumentOutcome:
     label = str(path)
     try:
@@ -191,7 +229,7 @@ def _convert_image(
             )
 
         warnings: list[str] = []
-        front_matter = render_front_matter(path.name, MODEL_ID, datetime.now())
+        front_matter = render_front_matter(path.name, model_name, datetime.now())
         with MarkdownOutput(derive_output_path(path), front_matter) as output:
             if result.status is PageStatus.EMPTY:
                 warnings.append(f"empty OCR response for {path.name}")
@@ -208,6 +246,7 @@ def _convert_pdf(
     client: OCRClient,
     display: DisplayCoordinator,
     page_selection: PageSelection | None = None,
+    model_name: str = "",
 ) -> DocumentOutcome:
     label = str(path)
     try:
@@ -230,7 +269,7 @@ def _convert_pdf(
     display.start(path, len(selected))
     front_matter = render_front_matter(
         path.name,
-        MODEL_ID,
+        model_name,
         datetime.now(),
         pages=page_selection.to_spec() if page_selection is not None else None,
     )

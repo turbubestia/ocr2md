@@ -1,10 +1,10 @@
 """OCR client for the local LightOnOCR llama.cpp server.
 
-Sends image-only chat-completion requests to the fixed base URL and returns
-an intermediate page-result representation. Failure semantics follow R7:
-connection/API/timeout failures abort the run (``OCRAbortError``); an empty
-model response is a warn-status result, not an exception. There is no retry,
-health-check, or server-management logic (R10).
+Sends image-only chat-completion requests to the configured base URL and
+returns an intermediate page-result representation. Failure semantics follow
+R7: connection/API/timeout failures abort the run (``OCRAbortError``); an
+empty model response is a warn-status result, not an exception. There is no
+retry, health-check, or server-management logic (R10).
 """
 
 from __future__ import annotations
@@ -15,8 +15,6 @@ from enum import Enum
 
 import openai
 
-BASE_URL = "http://127.0.0.1:8080"
-MODEL_ID = "LightOnOCR-3-0.8B"
 # The local server ignores authentication; any non-empty key satisfies the client.
 _PLACEHOLDER_API_KEY = "ocr2md"
 
@@ -46,11 +44,13 @@ class OCRAbortError(RuntimeError):
 
 
 class OCRClient:
-    """Issues image-only OCR requests to the fixed local server."""
+    """Issues image-only OCR requests to the configured local server."""
 
-    def __init__(self) -> None:
+    def __init__(self, base_url: str, model_name: str) -> None:
+        self._base_url = base_url
+        self._model_name = model_name
         self._client = openai.OpenAI(
-            base_url=BASE_URL,
+            base_url=base_url,
             api_key=_PLACEHOLDER_API_KEY,
             # No retries: the server is an external precondition (R10).
             max_retries=0,
@@ -64,7 +64,7 @@ class OCRClient:
         data_url = "data:image/png;base64," + base64.b64encode(image_png).decode("ascii")
         try:
             completion = self._client.chat.completions.create(
-                model=MODEL_ID,
+                model=self._model_name,
                 messages=[
                     {
                         "role": "user",
@@ -76,7 +76,7 @@ class OCRClient:
             )
         except openai.APIConnectionError as exc:
             raise OCRAbortError(
-                f"cannot reach the OCR server at {BASE_URL}: {exc}"
+                f"cannot reach the OCR server at {self._base_url}: {exc}"
             ) from exc
         except openai.APIError as exc:
             raise OCRAbortError(f"OCR request failed: {exc}") from exc

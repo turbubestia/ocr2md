@@ -16,10 +16,10 @@ sending your documents to a cloud OCR service.
 
 - Python 3.14 or newer
 - [uv](https://docs.astral.sh/uv/) (recommended) or pip
-- A local OCR server reachable at `http://127.0.0.1:8080`, serving the
-  `LightOnOCR-3-0.8B` model through an OpenAI-compatible chat-completions API
-  (e.g. `llama-server` with the model loaded). `ocr2md` does not start, stop,
-  or health-check the server — start it yourself before converting.
+- A local OCR server serving an OCR model through an OpenAI-compatible
+  chat-completions API (e.g. `llama-server` with the model loaded), reachable
+  at `http://127.0.0.1:8080` by default. `ocr2md` does not start, stop, or
+  health-check the server — start it yourself before converting.
 
 ## Install
 
@@ -72,6 +72,8 @@ ocr2md report.pdf
 |---|---|
 | `-j, --jobs N` | Maximum number of documents converted concurrently (default: `4`). |
 | `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
+| `--model-url URL` | Base URL of the OCR server (default: saved setting, or `http://127.0.0.1:8080`). |
+| `--model-name NAME` | Model name served by the OCR server (default: saved setting, or `LightOnOCR-3-0.8B`). |
 | `--version` | Print the version and exit. |
 | `-h, --help` | Show help and exit. |
 
@@ -95,11 +97,24 @@ Convert every PDF in a directory with two workers:
 ocr2md -j 2 'doc-*.pdf'
 ```
 
+Use a different OCR server and model:
+
+```powershell
+ocr2md --model-url http://192.168.1.147:8080 --model-name LightOnOCR-3-0.8B report.pdf
+```
+
 ## Behavior notes
 
-- Progress is shown on stderr (one line per in-flight document); stdout stays
-  clean. Warnings and failures are collected and printed as a single summary
-  at the end of the run.
+- At the start of each run, the effective OCR server and model are printed to
+  stdout (`OCR server: ...` / `OCR model: ...`). Progress is shown on stderr
+  (one line per in-flight document). Warnings and failures are collected and
+  printed as a single summary at the end of the run.
+- The model URL and name resolve per field: `--model-url` / `--model-name`
+  flags first, then the saved settings in `~/.config/ocr2md/settings.json`,
+  then the built-in defaults. When either flag is supplied, the full resolved
+  configuration is saved to that file (after validation, before conversion),
+  so later flag-less runs reuse it. A malformed or wrong-typed settings file
+  aborts the run; a valid flag overrides a bad stored value for that field.
 - A failed document does not stop the others. The exit code is `0` when every
   document converted (warnings are not failures) and `1` otherwise.
 - Pages that fail to rasterize, or return an empty OCR response, are skipped

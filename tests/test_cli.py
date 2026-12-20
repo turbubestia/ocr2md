@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 import threading
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -34,6 +36,16 @@ def make_png(path, mode="RGB", size=(64, 64), color=(200, 30, 30)):
 
 def run(main_args):
     return main([str(arg) for arg in main_args])
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path):
+    """Keep tests off the real ~/.config/ocr2md/settings.json."""
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+
+
+def settings_file(tmp_path):
+    return tmp_path / "home" / ".config" / "ocr2md" / "settings.json"
 
 
 # --- R1: single-file CLI contract -------------------------------------------------
@@ -147,7 +159,9 @@ def test_image_empty_response_warns_but_succeeds_with_empty_md(monkeypatch, tmp_
     assert output.read_text(encoding="utf-8").endswith("---\n\n")
     captured = capsys.readouterr()
     assert "warning" in captured.err
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
 
 
 def test_image_alpha_channel_is_composited_to_rgb(monkeypatch, tmp_path):
@@ -177,7 +191,7 @@ def test_unreachable_server_names_base_url_and_exits_nonzero(monkeypatch, tmp_pa
     assert run([source]) != 0
     captured = capsys.readouterr()
     assert "http://127.0.0.1:8080" in captured.err
-    assert captured.out == ""
+    assert "OCR server: http://127.0.0.1:8080" in captured.out
 
 
 # --- R5/R6/R8: PDF conversion, partial output, progress ---------------------------
@@ -200,7 +214,9 @@ def test_pdf_converts_pages_in_order_with_separators_and_progress(monkeypatch, t
     assert "converted: " in content
 
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
     assert PROGRESS_PATTERN.search(captured.err), captured.err
     assert re.search(r"\b3/3\b", captured.err)
 
@@ -249,7 +265,9 @@ def test_pdf_raster_failure_warns_skips_and_continues(monkeypatch, tmp_path, cap
     captured = capsys.readouterr()
     assert "page 2" in captured.err
     assert "rasterization failed" in captured.err
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
 
 
 def test_pdf_empty_page_response_warns_and_continues(monkeypatch, tmp_path, capsys):
@@ -457,7 +475,9 @@ def test_pattern_converts_all_matches(monkeypatch, tmp_path, capsys):
             encoding="utf-8"
         ).endswith("# Doc")
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
     assert "summary:" not in captured.err  # clean run stays silent (M8)
 
 
@@ -542,7 +562,9 @@ def test_one_document_fails_others_continue(monkeypatch, tmp_path, capsys):
     assert (tmp_path / "scan-a - ocr.md").read_text(encoding="utf-8").endswith("# A")
     assert not (tmp_path / "scan-b - ocr.md").exists()  # output only created on success
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
     assert "scan-b.png" in captured.err
     assert "http://127.0.0.1:8080" in captured.err
 
@@ -578,7 +600,9 @@ def test_failed_pdf_keeps_partial_pages_while_sibling_completes(
         "# B\n\n---\n\n# B"
     )
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
     assert "doc-a.pdf" in captured.err
     assert "http://127.0.0.1:8080" in captured.err
 
@@ -595,7 +619,9 @@ def test_server_down_fails_every_document(monkeypatch, tmp_path, capsys):
 
     assert exit_code != 0
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
     # Each document is recorded individually in the summary (M5).
     assert "scan-a.png" in captured.err
     assert "scan-b.png" in captured.err
@@ -639,7 +665,9 @@ def test_clean_run_prints_no_summary(monkeypatch, tmp_path, capsys):
 
     captured = capsys.readouterr()
     assert "summary:" not in captured.err
-    assert captured.out == ""
+    assert captured.out == (
+        "OCR server: http://127.0.0.1:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
 
 
 # --- M10: model contract under parallel load ---------------------------------------------
@@ -660,3 +688,162 @@ def test_request_shape_holds_under_parallel_load(monkeypatch, tmp_path, capsys):
         assert (
             [part["type"] for part in body["messages"][0]["content"]] == ["image_url"]
         )
+
+
+# --- Model configuration: flags, settings file, banner ---------------------------
+
+
+def test_flags_drive_request_front_matter_banner_and_save(
+    monkeypatch, tmp_path, capsys
+):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    exit_code = run(
+        [
+            "--model-url",
+            "http://192.168.1.147:8080",
+            "--model-name",
+            "LightOnOCR-3-0.8B",
+            source,
+        ]
+    )
+
+    assert exit_code == 0
+    assert str(captured[0].url).startswith("http://192.168.1.147:8080")
+    assert request_body(captured[0])["model"] == "LightOnOCR-3-0.8B"
+    output = (tmp_path / (source.stem + " - ocr.md")).read_text(encoding="utf-8")
+    assert "model: LightOnOCR-3-0.8B" in output
+    assert capsys.readouterr().out == (
+        "OCR server: http://192.168.1.147:8080\nOCR model: LightOnOCR-3-0.8B\n"
+    )
+    assert json.loads(settings_file(tmp_path).read_text(encoding="utf-8")) == {
+        "model_url": "http://192.168.1.147:8080",
+        "model_name": "LightOnOCR-3-0.8B",
+    }
+
+
+def test_custom_model_name_in_front_matter(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--model-name", "Custom-1.0", source]) == 0
+
+    output = (tmp_path / (source.stem + " - ocr.md")).read_text(encoding="utf-8")
+    assert "model: Custom-1.0" in output
+
+
+def test_saved_settings_are_reused_without_flags(monkeypatch, tmp_path, capsys):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {"model_url": "http://192.168.1.147:8080", "model_name": "Saved-2.0"}
+        ),
+        encoding="utf-8",
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) == 0
+
+    assert str(captured[0].url).startswith("http://192.168.1.147:8080")
+    assert request_body(captured[0])["model"] == "Saved-2.0"
+    assert capsys.readouterr().out == (
+        "OCR server: http://192.168.1.147:8080\nOCR model: Saved-2.0\n"
+    )
+
+
+def test_single_flag_merges_saved_other_field(monkeypatch, tmp_path):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps({"model_url": "http://192.168.1.147:8080"}), encoding="utf-8"
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--model-name", "Flag-1.0", source]) == 0
+
+    assert str(captured[0].url).startswith("http://192.168.1.147:8080")
+    assert request_body(captured[0])["model"] == "Flag-1.0"
+    assert json.loads(settings.read_text(encoding="utf-8")) == {
+        "model_url": "http://192.168.1.147:8080",
+        "model_name": "Flag-1.0",
+    }
+
+
+def test_flagless_run_does_not_create_settings_file(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) == 0
+
+    assert not settings_file(tmp_path).exists()
+
+
+def test_flag_with_missing_file_does_not_save(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+
+    exit_code = run(["--model-name", "Flag-1.0", tmp_path / "missing.pdf"])
+
+    assert exit_code != 0
+    assert "file not found" in capsys.readouterr().err
+    assert not settings_file(tmp_path).exists()
+
+
+def test_invalid_flag_value_beats_missing_file(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+
+    exit_code = run(["--model-url", "ftp://host", tmp_path / "missing.pdf"])
+
+    assert exit_code != 0
+    assert "invalid model URL" in capsys.readouterr().err
+    assert not settings_file(tmp_path).exists()
+
+
+def test_malformed_settings_aborts_before_conversion(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{not json", encoding="utf-8")
+    source = make_png(tmp_path / "scan.png")
+
+    exit_code = run([source])
+
+    assert exit_code != 0
+    assert str(settings) in capsys.readouterr().err
+    assert not (tmp_path / (source.stem + " - ocr.md")).exists()
+
+
+def test_flag_repairs_wrong_typed_stored_value(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"model_url": 8080}), encoding="utf-8")
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--model-url", "http://192.168.1.147:8080", source]) == 0
+
+    assert json.loads(settings.read_text(encoding="utf-8"))["model_url"] == (
+        "http://192.168.1.147:8080"
+    )
+
+
+def test_unreachable_server_names_custom_url(monkeypatch, tmp_path, capsys):
+    def handler(request):
+        raise httpx2.ConnectError("Connection refused")
+
+    install_mock_server(monkeypatch, handler)
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--model-url", "http://192.168.1.147:8080", source]) != 0
+
+    assert "http://192.168.1.147:8080" in capsys.readouterr().err
+
+
+def test_mode_name_is_not_a_flag(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--mode-name", "LightOnOCR-3-0.8B", "scan.png"])
+    assert exc_info.value.code != 0
+    assert "unrecognized arguments" in capsys.readouterr().err
