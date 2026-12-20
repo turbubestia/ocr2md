@@ -23,7 +23,7 @@ import ocr2md.ocr_client as ocr_client_module
 Handler = Callable[[httpx2.Request], httpx2.Response]
 
 
-def chat_completion(text: str) -> httpx2.Response:
+def chat_completion(text: str, finish_reason: str = "stop") -> httpx2.Response:
     """Build a canned OpenAI chat-completion response carrying ``text``."""
     return httpx2.Response(
         200,
@@ -36,7 +36,7 @@ def chat_completion(text: str) -> httpx2.Response:
                 {
                     "index": 0,
                     "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop",
+                    "finish_reason": finish_reason,
                 }
             ],
         },

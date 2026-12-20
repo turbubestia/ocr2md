@@ -6,7 +6,7 @@ import httpx2
 import pytest
 
 from conftest import chat_completion, install_mock_server, request_body
-from ocr2md.ocr_client import OCRAbortError, OCRClient, PageStatus
+from ocr2md.ocr_client import MAX_TOKENS, OCRAbortError, OCRClient, PageStatus
 
 BASE_URL = "http://127.0.0.1:8080"
 MODEL_ID = "LightOnOCR-3-0.8B"
@@ -36,6 +36,7 @@ def test_request_shape_is_image_only_with_fixed_target(monkeypatch):
     assert str(request.url) == f"{BASE_URL}/chat/completions"
     body = request_body(request)
     assert body["model"] == MODEL_ID
+    assert body["max_tokens"] == MAX_TOKENS
     messages = body["messages"]
     assert len(messages) == 1
     content = messages[0]["content"]
@@ -51,6 +52,17 @@ def test_empty_response_is_warn_status(monkeypatch):
 
     assert result.status is PageStatus.EMPTY
     assert result.text == ""
+
+
+def test_length_finish_reason_is_truncated_status(monkeypatch):
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion("# Cut off", finish_reason="length")
+    )
+
+    result = make_client().ocr_image("1", b"png-bytes")
+
+    assert result.status is PageStatus.TRUNCATED
+    assert result.text == "# Cut off"
 
 
 def test_connection_failure_is_fatal_with_base_url(monkeypatch):

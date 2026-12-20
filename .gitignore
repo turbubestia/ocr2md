@@ -33,6 +33,7 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+*.code-workspace
 
 # Issue system
 .issues/

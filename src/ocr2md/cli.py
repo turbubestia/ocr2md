@@ -233,6 +233,11 @@ def _convert_image(
         with MarkdownOutput(derive_output_path(path), front_matter) as output:
             if result.status is PageStatus.EMPTY:
                 warnings.append(f"empty OCR response for {path.name}")
+            elif result.status is PageStatus.TRUNCATED:
+                warnings.append(
+                    f"OCR response truncated for {path.name} "
+                    f"(generation limit reached)"
+                )
             output.append_page(result.text)
         display.tick(path)
         status = DocumentStatus.PARTIAL if warnings else DocumentStatus.OK
@@ -297,6 +302,11 @@ def _convert_pdf(
 
                 if result.status is PageStatus.EMPTY:
                     warnings.append(f"page {page_no}: empty OCR response")
+                elif result.status is PageStatus.TRUNCATED:
+                    warnings.append(
+                        f"page {page_no}: OCR response truncated "
+                        f"(generation limit reached)"
+                    )
                 output.append_page(result.text)
                 display.tick(path)
     finally:

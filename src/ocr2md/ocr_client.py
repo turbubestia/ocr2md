@@ -3,8 +3,8 @@
 Sends image-only chat-completion requests to the configured base URL and
 returns an intermediate page-result representation. Failure semantics follow
 R7: connection/API/timeout failures abort the run (``OCRAbortError``); an
-empty model response is a warn-status result, not an exception. There is no
-retry, health-check, or server-management logic (R10).
+empty or truncated model response is a warn-status result, not an exception.
+There is no retry, health-check, or server-management logic (R10).
 """
 
 from __future__ import annotations
@@ -15,6 +15,12 @@ from enum import Enum
 
 import openai
 
+# Dense pages (e.g. a W-2 form) need more than the server's default generation
+# cap of 4096 tokens; without an explicit max_tokens the response is cut off
+# mid-content with finish_reason "length". 8192 leaves room for the prompt
+# (image tokens) within the server's 8196-token context window.
+MAX_TOKENS = 8192
+
 # The local server ignores authentication; any non-empty key satisfies the client.
 _PLACEHOLDER_API_KEY = "ocr2md"
 
@@ -24,6 +30,7 @@ class PageStatus(Enum):
 
     SUCCESS = "success"
     EMPTY = "empty"
+    TRUNCATED = "truncated"
 
 
 @dataclass(frozen=True)
@@ -65,6 +72,7 @@ class OCRClient:
         try:
             completion = self._client.chat.completions.create(
                 model=self._model_name,
+                max_tokens=MAX_TOKENS,
                 messages=[
                     {
                         "role": "user",
@@ -81,6 +89,12 @@ class OCRClient:
         except openai.APIError as exc:
             raise OCRAbortError(f"OCR request failed: {exc}") from exc
 
-        text = completion.choices[0].message.content or ""
-        status = PageStatus.SUCCESS if text.strip() else PageStatus.EMPTY
+        choice = completion.choices[0]
+        text = choice.message.content or ""
+        if not text.strip():
+            status = PageStatus.EMPTY
+        elif choice.finish_reason == "length":
+            status = PageStatus.TRUNCATED
+        else:
+            status = PageStatus.SUCCESS
         return PageResult(page=page, text=text, status=status)

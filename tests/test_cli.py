@@ -847,3 +847,38 @@ def test_mode_name_is_not_a_flag(capsys):
         main(["--mode-name", "LightOnOCR-3-0.8B", "scan.png"])
     assert exc_info.value.code != 0
     assert "unrecognized arguments" in capsys.readouterr().err
+
+
+# --- Truncation: finish_reason "length" warns instead of silently cutting off ---
+
+
+def test_truncated_image_response_warns_and_marks_partial(
+    monkeypatch, tmp_path, capsys
+):
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion("# Cut off", finish_reason="length")
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) == 0
+
+    captured = capsys.readouterr()
+    assert "truncated" in captured.err
+    assert "1 document(s): 0 ok, 1 partial, 0 failed" in captured.err
+    assert (tmp_path / (source.stem + " - ocr.md")).read_text(
+        encoding="utf-8"
+    ).endswith("# Cut off")
+
+
+def test_truncated_pdf_page_warns_and_marks_partial(monkeypatch, tmp_path, capsys):
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion("# Cut off", finish_reason="length")
+    )
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)])
+
+    assert run([pdf_path]) == 0
+
+    captured = capsys.readouterr()
+    assert "page 1: OCR response truncated" in captured.err
+    assert "1 document(s): 0 ok, 1 partial, 0 failed" in captured.err
