@@ -100,7 +100,7 @@ def test_whitespace_around_numbers_is_tolerated(tmp_path):
     assert "![Alt.](doc/figure-1.png)" in result.text
 
 
-def test_chart_extracts_figure_and_keeps_table(tmp_path):
+def test_chart_extracts_figure_and_drops_table(tmp_path):
     extractor = FigureExtractor(tmp_path / "doc.pdf")
 
     result = extractor.process_page(
@@ -116,18 +116,97 @@ def test_chart_extracts_figure_and_keeps_table(tmp_path):
     )
 
     assert result.warnings == ()
-    assert result.text == (
-        "![](doc/figure-1.png)\n"
-        "<table>\n"
-        "  <thead>\n"
-        "    <tr><th>RLC entry (1,1)</th></tr>\n"
-        "  </thead>\n"
-        "  <tbody>\n"
-        "    <tr><td>-10⁻¹</td></tr>\n"
-        "  </tbody>\n"
-        "</table>\n\nBody text."
-    )
+    assert result.text == "![](doc/figure-1.png)\n\nBody text."
     assert load(tmp_path / "doc" / "figure-1.png").size == (717, 186)
+
+
+def test_chart_drops_single_line_table(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) <table><tr><td>1</td></tr></table>\nBody text.",
+        make_raster(),
+    )
+
+    assert result.text == "![](doc/figure-1.png)\nBody text."
+
+
+def test_chart_keeps_text_before_table(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) Fig. 2: Voltage vs. time. <table>\n"
+        "<tr><td>1</td></tr>\n</table>\nBody text.",
+        make_raster(),
+    )
+
+    assert result.text == (
+        "![](doc/figure-1.png)\nFig. 2: Voltage vs. time.\nBody text."
+    )
+
+
+def test_chart_keeps_non_table_remainder(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) A caption, not a table.\nBody text.",
+        make_raster(),
+    )
+
+    assert result.text == (
+        "![](doc/figure-1.png)\nA caption, not a table.\nBody text."
+    )
+
+
+def test_chart_keeps_unclosed_table(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) <table>\n<tr><td>1</td></tr>\nBody text.",
+        make_raster(),
+    )
+
+    assert result.text == (
+        "![](doc/figure-1.png)\n<table>\n<tr><td>1</td></tr>\nBody text."
+    )
+
+
+def test_chart_table_matching_is_case_insensitive(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) <TABLE>\n<tr><td>1</td></tr>\n</TABLE>\nBody text.",
+        make_raster(),
+    )
+
+    assert result.text == "![](doc/figure-1.png)\nBody text."
+
+
+def test_chart_keeps_second_table_after_first_close(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) <table>\n<tr><td>1</td></tr>\n</table>\n"
+        "<table><tr><td>2</td></tr></table>",
+        make_raster(),
+    )
+
+    assert result.text == (
+        "![](doc/figure-1.png)\n<table><tr><td>2</td></tr></table>"
+    )
+
+
+def test_chart_keep_labels_keeps_table(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf", keep_labels=True)
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100) <table>\n<tr><td>1</td></tr>\n</table>",
+        make_raster(),
+    )
+
+    assert result.text == (
+        "![](doc/figure-1.png)\n<table>\n<tr><td>1</td></tr>\n</table>"
+    )
 
 
 def test_chart_shares_numbering_with_images(tmp_path):
@@ -142,14 +221,36 @@ def test_chart_shares_numbering_with_images(tmp_path):
     assert (tmp_path / "doc" / "figure-2.png").exists()
 
 
-def test_chart_with_empty_remainder_keeps_following_table(tmp_path):
+def test_chart_with_empty_remainder_drops_following_table(tmp_path):
     extractor = FigureExtractor(tmp_path / "doc.pdf")
 
     result = extractor.process_page(
         "![chart](0,0,100,100)\n<table></table>", make_raster()
     )
 
-    assert result.text == "![](doc/figure-1.png)\n<table></table>"
+    assert result.text == "![](doc/figure-1.png)"
+
+
+def test_chart_with_empty_remainder_drops_multiline_following_table(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100)\n<table>\n<tr><td>1</td></tr>\n</table>\nBody text.",
+        make_raster(),
+    )
+
+    assert result.text == "![](doc/figure-1.png)\nBody text."
+
+
+def test_chart_with_empty_remainder_keeps_unclosed_following_table(tmp_path):
+    extractor = FigureExtractor(tmp_path / "doc.pdf")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100)\n<table>\n<tr><td>1</td></tr>",
+        make_raster(),
+    )
+
+    assert result.text == "![](doc/figure-1.png)\n<table>\n<tr><td>1</td></tr>"
 
 
 def test_chart_invalid_box_warns_and_keeps_placeholder(tmp_path):

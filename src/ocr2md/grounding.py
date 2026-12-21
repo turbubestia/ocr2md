@@ -8,10 +8,12 @@ cropped from the raster sent to the server and saved as a PNG in a
 stem-named folder beside the output, and the placeholder is rewritten as an
 image link. For ``image`` the same-line content (or, when empty, the
 following line) becomes the alt text; for ``chart`` the alt text is empty
-and the block's content (typically an HTML table) is kept untouched. With
-``keep_labels`` the other labels (including ``image+``/``chart+``
-continuations) pass through verbatim; without it their placeholder prefix
-is stripped, keeping the content, and lines with no content are dropped.
+and, unless ``keep_labels`` is set, a complete ``<table>…</table>`` span
+belonging to the chart is dropped (an unclosed table is kept for
+debugging). With ``keep_labels`` the other labels (including
+``image+``/``chart+`` continuations) pass through verbatim; without it
+their placeholder prefix is stripped, keeping the content, and lines with
+no content are dropped.
 
 Pillow's lazy plugin initialization is not thread-safe (see pdf_source.py),
 so decoding and cropping run under the shared native lock.
@@ -115,12 +117,13 @@ class FigureExtractor:
                 index += 1
                 continue
             if placeholder.label == "chart":
-                # The chart's content (typically an HTML table) stays in the
-                # Markdown; only the placeholder becomes a figure link.
                 output.append(f"![]({self._folder.name}/figure-{number}.png)")
-                if placeholder.remainder.strip():
-                    output.append(placeholder.remainder.strip())
-                index += 1
+                if self._keep_labels:
+                    if placeholder.remainder.strip():
+                        output.append(placeholder.remainder.strip())
+                    index += 1
+                else:
+                    index = _drop_chart_table(lines, index, placeholder.remainder, output)
             else:
                 alt, consumed = _take_alt_text(lines, index, placeholder.remainder)
                 output.append(f"![{alt}]({self._folder.name}/figure-{number}.png)")
@@ -164,6 +167,66 @@ def _parse_box(raw_coords: str) -> tuple[int, int, int, int] | None:
     if x2 <= x1 or y2 <= y1:
         return None
     return (x1, y1, x2, y2)
+
+
+_TABLE_OPEN_RE = re.compile(r"<table\b", re.IGNORECASE)
+_TABLE_CLOSE_RE = re.compile(r"</table\s*>", re.IGNORECASE)
+
+
+def _drop_chart_table(
+    lines: list[str], index: int, remainder: str, output: list[str]
+) -> int:
+    """Drop a complete ``<table>…</table>`` span belonging to a chart.
+
+    The span starts at the first ``<table`` in the placeholder's remainder
+    or, when the remainder is blank, on a following line, and ends at the
+    first ``</table>`` at or after it. Text preceding ``<table`` on the
+    opening line is kept. Returns the next unconsumed line index. When no
+    complete span exists (no opening, or no closing), the remainder is kept
+    and following lines flow through the main loop unchanged.
+    """
+    if remainder.strip():
+        opening = _TABLE_OPEN_RE.search(remainder)
+        if opening is None:
+            output.append(remainder.strip())
+            return index + 1
+        if _TABLE_CLOSE_RE.search(remainder, opening.end()):
+            prefix = remainder[: opening.start()].strip()
+            if prefix:
+                output.append(prefix)
+            return index + 1
+        end = _consume_table_lines(lines, index + 1)
+        if end is not None:
+            prefix = remainder[: opening.start()].strip()
+            if prefix:
+                output.append(prefix)
+            return end
+        output.append(remainder.strip())
+        return index + 1
+    if index + 1 >= len(lines):
+        return index + 1
+    following = lines[index + 1]
+    opening = _TABLE_OPEN_RE.search(following)
+    if opening is None:
+        return index + 1
+    if _TABLE_CLOSE_RE.search(following, opening.end()):
+        return index + 2
+    end = _consume_table_lines(lines, index + 2)
+    # Unclosed: return index + 1 so the main loop emits the table lines.
+    return end if end is not None else index + 1
+
+
+def _consume_table_lines(lines: list[str], index: int) -> int | None:
+    """Advance past lines until one contains ``</table>``.
+
+    Returns the next unconsumed index, or ``None`` when no closing tag
+    appears (the table is unclosed and must be kept for debugging).
+    """
+    while index < len(lines):
+        if _TABLE_CLOSE_RE.search(lines[index]):
+            return index + 1
+        index += 1
+    return None
 
 
 def _take_alt_text(

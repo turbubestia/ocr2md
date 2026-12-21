@@ -1307,7 +1307,7 @@ def test_bbox_truncated_response_still_extracts_complete_placeholder(
     assert "truncated" in capsys.readouterr().err
 
 
-def test_bbox_chart_extracts_figure_and_keeps_table(monkeypatch, tmp_path):
+def test_bbox_chart_extracts_figure_and_drops_table(monkeypatch, tmp_path):
     install_mock_server(
         monkeypatch,
         lambda req: chat_completion(
@@ -1327,11 +1327,32 @@ def test_bbox_chart_extracts_figure_and_keeps_table(monkeypatch, tmp_path):
 
     content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
     assert "![](scan/figure-1.png)" in content
-    assert "<table>" in content
-    assert "<td>-10⁻¹</td>" in content
+    assert "<table>" not in content
+    assert "<td>-10⁻¹</td>" not in content
     assert "![chart]" not in content
     with Image.open(tmp_path / "scan" / "figure-1.png") as figure:
         assert figure.size == (717, 186)
+
+
+def test_bbox_keep_chart_keeps_table(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![chart](101,84,818,270) <table>\n"
+            "  <tbody>\n"
+            "    <tr><td>-10⁻¹</td></tr>\n"
+            "  </tbody>\n"
+            "</table>"
+        ),
+    )
+    source = make_png(tmp_path / "scan.png", size=(1000, 1000))
+
+    assert run(["--bbox-keep", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "![](scan/figure-1.png)" in content
+    assert "<table>" in content
+    assert "<td>-10⁻¹</td>" in content
 
 
 def test_bbox_strips_other_labels_by_default(monkeypatch, tmp_path):
