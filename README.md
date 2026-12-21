@@ -138,6 +138,12 @@ ocr2md --bbox-keep report.pdf
 - PDF pages that fail to rasterize or return an empty OCR response retain their
   page-break marker, are skipped for OCR text, and produce a warning; the
   document is marked partial.
+- If the model exhausts the generation token window (a truncated response),
+  the page is retried up to 3 attempts total, waiting 5 seconds between
+  attempts. A retry that succeeds is recorded as a note in the end-of-run
+  summary; if all attempts truncate, the page is written from the final
+  attempt with a warning annotated with the attempt count, and the document
+  is marked partial.
 - If the OCR server is unreachable, the run fails with an error naming the
   server URL. Pages already written stay on disk.
 - `--pages` is validated before any conversion: malformed specs, selections

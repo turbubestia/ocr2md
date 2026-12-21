@@ -22,8 +22,10 @@ from conftest import (
     make_pdf,
     make_pdf_corpus,
     request_body,
+    sequence_handler,
 )
 from ocr2md.cli import main
+from ocr2md.ocr_client import OCRClient
 from ocr2md.pdf_source import PdfSource, RasterError
 
 PROGRESS_PATTERN = re.compile(r".+ \[[-#]+\] \d+/\d+")
@@ -43,6 +45,18 @@ def run(main_args):
 def isolated_home(monkeypatch, tmp_path):
     """Keep tests off the real ~/.config/ocr2md/settings.json."""
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+
+
+@pytest.fixture(autouse=True)
+def no_retry_sleep(monkeypatch):
+    """Skip the real 5-second retry waits in CLI tests."""
+    original_init = OCRClient.__init__
+
+    def init_without_sleep(self, *args, **kwargs):
+        kwargs.setdefault("sleep", lambda _seconds: None)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(OCRClient, "__init__", init_without_sleep)
 
 
 def settings_file(tmp_path):
@@ -1100,7 +1114,7 @@ def test_mode_name_is_not_a_flag(capsys):
 def test_truncated_image_response_warns_and_marks_partial(
     monkeypatch, tmp_path, capsys
 ):
-    install_mock_server(
+    captured_requests = install_mock_server(
         monkeypatch, lambda req: chat_completion("# Cut off", finish_reason="length")
     )
     source = make_png(tmp_path / "scan.png")
@@ -1109,14 +1123,16 @@ def test_truncated_image_response_warns_and_marks_partial(
 
     captured = capsys.readouterr()
     assert "truncated" in captured.err
+    assert "after 3 attempts" in captured.err
     assert "1 document(s): 0 ok, 1 partial, 0 failed" in captured.err
+    assert len(captured_requests) == 3
     assert (tmp_path / (source.stem + " - ocr.md")).read_text(
         encoding="utf-8"
     ).endswith("# Cut off")
 
 
 def test_truncated_pdf_page_warns_and_marks_partial(monkeypatch, tmp_path, capsys):
-    install_mock_server(
+    captured_requests = install_mock_server(
         monkeypatch, lambda req: chat_completion("# Cut off", finish_reason="length")
     )
     pdf_path = tmp_path / "doc.pdf"
@@ -1126,7 +1142,59 @@ def test_truncated_pdf_page_warns_and_marks_partial(monkeypatch, tmp_path, capsy
 
     captured = capsys.readouterr()
     assert "page 1: OCR response truncated" in captured.err
+    assert "after 3 attempts" in captured.err
     assert "1 document(s): 0 ok, 1 partial, 0 failed" in captured.err
+    assert len(captured_requests) == 3
+
+
+def test_truncated_then_success_notes_retry_and_stays_ok(
+    monkeypatch, tmp_path, capsys
+):
+    captured_requests = install_mock_server(
+        monkeypatch,
+        sequence_handler(
+            [
+                chat_completion("# Cut off", finish_reason="length"),
+                chat_completion("# Complete"),
+            ]
+        ),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) == 0
+
+    captured = capsys.readouterr()
+    assert "note: scan.png: OCR response truncated; succeeded on attempt 2" in (
+        captured.err
+    )
+    assert "truncated (generation limit reached)" not in captured.err
+    assert "1 document(s): 1 ok, 0 partial, 0 failed; 0 warning(s)" in captured.err
+    assert len(captured_requests) == 2
+    assert (tmp_path / (source.stem + " - ocr.md")).read_text(
+        encoding="utf-8"
+    ).endswith("# Complete")
+
+
+def test_truncated_then_empty_warns_and_notes(monkeypatch, tmp_path, capsys):
+    install_mock_server(
+        monkeypatch,
+        sequence_handler(
+            [
+                chat_completion("# Cut off", finish_reason="length"),
+                chat_completion(""),
+            ]
+        ),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run([source]) == 0
+
+    captured = capsys.readouterr()
+    assert "warning: scan.png: empty OCR response" in captured.err
+    assert "note: scan.png: OCR response truncated; empty response on attempt 2" in (
+        captured.err
+    )
+    assert "1 document(s): 0 ok, 1 partial, 0 failed; 1 warning(s)" in captured.err
 
 
 # --- --bbox: grounding prompt and figure extraction (B1-B11) -------------------------
@@ -1305,6 +1373,33 @@ def test_bbox_truncated_response_still_extracts_complete_placeholder(
         encoding="utf-8"
     )
     assert "truncated" in capsys.readouterr().err
+
+
+def test_bbox_truncated_then_success_retries(monkeypatch, tmp_path, capsys):
+    captured_requests = install_mock_server(
+        monkeypatch,
+        sequence_handler(
+            [
+                chat_completion(
+                    "![image](0,0,100,100)\nAlt.", finish_reason="length"
+                ),
+                chat_completion("![image](0,0,100,100)\nAlt."),
+            ]
+        ),
+    )
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--bbox", source]) == 0
+
+    assert (tmp_path / "scan" / "figure-1.png").exists()
+    assert "![Alt.](scan/figure-1.png)" in (tmp_path / "scan - ocr.md").read_text(
+        encoding="utf-8"
+    )
+    captured = capsys.readouterr()
+    assert "note: scan.png: OCR response truncated; succeeded on attempt 2" in (
+        captured.err
+    )
+    assert len(captured_requests) == 2
 
 
 def test_bbox_chart_extracts_figure_and_drops_table(monkeypatch, tmp_path):

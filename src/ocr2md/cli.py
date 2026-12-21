@@ -363,6 +363,7 @@ class _Assembler:
         self._is_pdf = plan.path.suffix.lower() == PDF_EXTENSION
         self._display = display
         self._warnings: list[str] = []
+        self._notes: list[str] = []
         self._processed = 0
         self._output: MarkdownOutput | None = None
         self._extractor = (
@@ -400,15 +401,30 @@ class _Assembler:
             self._warnings.extend(
                 self._label(page_no, warning) for warning in processed.warnings
             )
-        if payload.result.status is PageStatus.EMPTY:
-            self._warnings.append(self._label(page_no, "empty OCR response"))
-        elif payload.result.status is PageStatus.TRUNCATED:
+        if payload.result.status is PageStatus.TRUNCATED:
             self._warnings.append(
                 self._label(
                     page_no,
-                    "OCR response truncated (generation limit reached)",
+                    "OCR response truncated (generation limit reached) "
+                    f"after {payload.result.attempts} attempts",
                 )
             )
+        else:
+            if payload.result.attempts > 1:
+                detail = (
+                    "succeeded"
+                    if payload.result.status is PageStatus.SUCCESS
+                    else "empty response"
+                )
+                self._notes.append(
+                    self._label(
+                        page_no,
+                        f"OCR response truncated; {detail} on "
+                        f"attempt {payload.result.attempts}",
+                    )
+                )
+            if payload.result.status is PageStatus.EMPTY:
+                self._warnings.append(self._label(page_no, "empty OCR response"))
         self._write(page_no, text, processed=True)
 
     def _label(self, page_no: int, message: str) -> str:
@@ -429,10 +445,14 @@ class _Assembler:
                 status=DocumentStatus.FAILED,
                 failure=self._warnings[0] if self._warnings else "no pages processed",
                 warnings=tuple(self._warnings),
+                notes=tuple(self._notes),
             )
         status = DocumentStatus.PARTIAL if self._warnings else DocumentStatus.OK
         return DocumentOutcome(
-            label=str(self._path), status=status, warnings=tuple(self._warnings)
+            label=str(self._path),
+            status=status,
+            warnings=tuple(self._warnings),
+            notes=tuple(self._notes),
         )
 
     def _write(self, page_no: int, text: str, *, processed: bool) -> None:

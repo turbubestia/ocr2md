@@ -33,6 +33,10 @@ class DocumentOutcome:
     status: DocumentStatus
     warnings: tuple[str, ...] = ()
     failure: str | None = None
+    # Informational findings (e.g. a retry that eventually succeeded):
+    # reported in the summary but never affect status, exit code, or the
+    # warning count.
+    notes: tuple[str, ...] = ()
 
 
 def render_summary(outcomes: Sequence[DocumentOutcome]) -> str | None:
@@ -43,18 +47,21 @@ def render_summary(outcomes: Sequence[DocumentOutcome]) -> str | None:
     the total warning count (M8).
     """
     findings = [
-        outcome for outcome in outcomes if outcome.status is not DocumentStatus.OK
+        outcome
+        for outcome in outcomes
+        if outcome.status is not DocumentStatus.OK or outcome.notes
     ]
     if not findings:
         return None
 
     lines = ["summary:"]
     for outcome in sorted(findings, key=lambda item: item.label):
-        if outcome.failure and not outcome.warnings:
+        if outcome.failure and not outcome.warnings and not outcome.notes:
             lines.append(f"{outcome.label}: failed — {outcome.failure}")
         else:
             lines.append(f"{outcome.label}:")
             lines.extend(f"  warning: {warning}" for warning in outcome.warnings)
+            lines.extend(f"  note: {note}" for note in outcome.notes)
             if outcome.failure:
                 lines.append(f"  failed — {outcome.failure}")
 

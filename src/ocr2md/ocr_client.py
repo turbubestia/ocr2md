@@ -4,12 +4,16 @@ Sends image-only chat-completion requests to the configured base URL and
 returns an intermediate page-result representation. Failure semantics follow
 R7: connection/API/timeout failures abort the run (``OCRAbortError``); an
 empty or truncated model response is a warn-status result, not an exception.
-There is no retry, health-check, or server-management logic (R10).
+The only retry is for a truncated response (``finish_reason == "length"``):
+up to ``MAX_ATTEMPTS`` attempts with a fixed delay between them. There is no
+health-check or server-management logic (R10).
 """
 
 from __future__ import annotations
 
 import base64
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -20,6 +24,12 @@ import openai
 # mid-content with finish_reason "length". 8192 leaves room for the prompt
 # (image tokens) within the server's 8196-token context window.
 MAX_TOKENS = 8192
+
+# A model that loops and exhausts the token window usually recovers on a
+# fresh request; retry truncated responses up to this many total attempts,
+# waiting RETRY_DELAY_SECONDS between attempts.
+MAX_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 5.0
 
 # The local server ignores authentication; any non-empty key satisfies the client.
 _PLACEHOLDER_API_KEY = "ocr2md"
@@ -44,6 +54,7 @@ class PageResult:
     page: str
     text: str
     status: PageStatus
+    attempts: int = 1
 
 
 class OCRAbortError(RuntimeError):
@@ -53,13 +64,21 @@ class OCRAbortError(RuntimeError):
 class OCRClient:
     """Issues image-only OCR requests to the configured local server."""
 
-    def __init__(self, base_url: str, model_name: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model_name: str,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._base_url = base_url
         self._model_name = model_name
+        self._sleep = sleep
         self._client = openai.OpenAI(
             base_url=base_url,
             api_key=_PLACEHOLDER_API_KEY,
-            # No retries: the server is an external precondition (R10).
+            # No SDK retries: the server is an external precondition (R10).
+            # Truncation retries are handled explicitly in ocr_image.
             max_retries=0,
         )
 
@@ -71,6 +90,12 @@ class OCRClient:
         The request carries only the image — no prompt or instruction text (R4).
         With ``grounding``, the ``grounding`` prompt is appended after the
         image so the model returns labelled bounding boxes (B2).
+
+        A response with ``finish_reason == "length"`` (the model exhausted
+        the token window) is retried with the identical request, up to
+        ``MAX_ATTEMPTS`` total attempts, waiting ``RETRY_DELAY_SECONDS``
+        between attempts. The first non-``length`` response ends the loop;
+        only its text and status are returned.
         """
         data_url = "data:image/png;base64," + base64.b64encode(image_png).decode("ascii")
         content: list[dict] = [
@@ -78,29 +103,33 @@ class OCRClient:
         ]
         if grounding:
             content.append({"type": "text", "text": "grounding"})
-        try:
-            completion = self._client.chat.completions.create(
-                model=self._model_name,
-                max_tokens=MAX_TOKENS,
-                messages=[{"role": "user", "content": content}],
-            )
-        except openai.APIConnectionError as exc:
-            raise OCRAbortError(
-                f"cannot reach the OCR server at {self._base_url}: "
-                f"{_connection_detail(exc)}"
-            ) from exc
-        except openai.APIError as exc:
-            raise OCRAbortError(f"OCR request failed: {exc}") from exc
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                completion = self._client.chat.completions.create(
+                    model=self._model_name,
+                    max_tokens=MAX_TOKENS,
+                    messages=[{"role": "user", "content": content}],
+                )
+            except openai.APIConnectionError as exc:
+                raise OCRAbortError(
+                    f"cannot reach the OCR server at {self._base_url}: "
+                    f"{_connection_detail(exc)}"
+                ) from exc
+            except openai.APIError as exc:
+                raise OCRAbortError(f"OCR request failed: {exc}") from exc
 
-        choice = completion.choices[0]
-        text = choice.message.content or ""
-        if not text.strip():
-            status = PageStatus.EMPTY
-        elif choice.finish_reason == "length":
-            status = PageStatus.TRUNCATED
-        else:
-            status = PageStatus.SUCCESS
-        return PageResult(page=page, text=text, status=status)
+            choice = completion.choices[0]
+            if choice.finish_reason == "length" and attempt < MAX_ATTEMPTS:
+                self._sleep(RETRY_DELAY_SECONDS)
+                continue
+            text = choice.message.content or ""
+            if choice.finish_reason == "length":
+                status = PageStatus.TRUNCATED
+            elif not text.strip():
+                status = PageStatus.EMPTY
+            else:
+                status = PageStatus.SUCCESS
+            return PageResult(page=page, text=text, status=status, attempts=attempt)
 
 
 def _connection_detail(exc: openai.APIConnectionError) -> str:

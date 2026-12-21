@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -41,6 +42,19 @@ def chat_completion(text: str, finish_reason: str = "stop") -> httpx2.Response:
             ],
         },
     )
+
+
+def sequence_handler(responses: list[httpx2.Response]) -> Handler:
+    """Return a handler yielding each canned response in order, thread-safely."""
+
+    lock = threading.Lock()
+    iterator = iter(responses)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        with lock:
+            return next(iterator)
+
+    return handler
 
 
 def install_mock_server(monkeypatch, handler: Handler) -> list[httpx2.Request]:
