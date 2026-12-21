@@ -1,9 +1,10 @@
 """OCR model configuration: defaults, settings file, resolution, and saving.
 
-The effective model URL and model name resolve per field as CLI flag >
-``~/.config/ocr2md/settings.json`` > built-in default. A supplied flag
-ignores the stored value for that field entirely, so a valid flag repairs a
-bad stored value. Resolved values are verified before anything is saved.
+The effective model URL, model name, and parallelism resolve per field as
+CLI flag > ``~/.config/ocr2md/settings.json`` > built-in default. A supplied
+flag ignores the stored value for that field entirely, so a valid flag
+repairs a bad stored value. Resolved values are verified before anything is
+saved.
 """
 
 from __future__ import annotations
@@ -17,9 +18,11 @@ from urllib.parse import urlparse
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_MODEL_ID = "LightOnOCR-3-0.8B"
+DEFAULT_PARALLEL = 1
 
 _MODEL_URL_KEY = "model_url"
 _MODEL_NAME_KEY = "model_name"
+_PARALLEL_KEY = "parallel"
 
 
 class SettingsError(RuntimeError):
@@ -28,10 +31,11 @@ class SettingsError(RuntimeError):
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """The effective OCR server URL and model name for a run."""
+    """The effective OCR server URL, model name, and parallelism for a run."""
 
     base_url: str
     model_name: str
+    parallel: int = DEFAULT_PARALLEL
 
 
 def settings_path() -> Path:
@@ -42,11 +46,12 @@ def settings_path() -> Path:
 def resolve_config(
     model_url: str | None = None,
     model_name: str | None = None,
+    parallel: int | None = None,
     path: Path | None = None,
 ) -> ModelConfig:
     """Resolve the effective configuration from flags, settings, and defaults.
 
-    The settings file is always read when present, even when both flags are
+    The settings file is always read when present, even when all flags are
     supplied. Missing or empty stored values fall back to the default for
     that field; wrong-typed stored values abort only when no flag overrides
     the field.
@@ -69,16 +74,21 @@ def resolve_config(
         settings_file,
         "--model-name",
     )
+    jobs = _resolve_parallel(parallel, stored, settings_file)
     _verify_base_url(base_url)
     if not model:
         raise SettingsError("model name must not be empty")
-    return ModelConfig(base_url=base_url, model_name=model)
+    return ModelConfig(base_url=base_url, model_name=model, parallel=jobs)
 
 
 def save_config(config: ModelConfig, path: Path | None = None) -> None:
     """Persist the full resolved configuration, atomically via a temp file."""
     settings_file = path if path is not None else settings_path()
-    payload = {_MODEL_URL_KEY: config.base_url, _MODEL_NAME_KEY: config.model_name}
+    payload = {
+        _MODEL_URL_KEY: config.base_url,
+        _MODEL_NAME_KEY: config.model_name,
+        _PARALLEL_KEY: config.parallel,
+    }
     tmp_path: Path | None = None
     try:
         settings_file.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +155,30 @@ def _resolve_field(
         if value:
             return value
     return default
+
+
+def _resolve_parallel(
+    flag_value: int | None,
+    stored: dict | None,
+    path: Path,
+) -> int:
+    if flag_value is not None:
+        if flag_value < 1:
+            raise SettingsError("-j/--jobs must be at least 1")
+        return flag_value
+    if stored is not None and _PARALLEL_KEY in stored:
+        raw = stored[_PARALLEL_KEY]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise SettingsError(
+                f"settings file {path}: {_PARALLEL_KEY!r} must be an integer, "
+                f"got {type(raw).__name__}"
+            )
+        if raw < 1:
+            raise SettingsError(
+                f"settings file {path}: {_PARALLEL_KEY!r} must be at least 1"
+            )
+        return raw
+    return DEFAULT_PARALLEL
 
 
 def _verify_base_url(value: str) -> None:

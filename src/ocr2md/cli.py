@@ -31,11 +31,14 @@ from .expand import (
 from .markdown_output import MarkdownOutput, derive_output_path, render_front_matter
 from .ocr_client import OCRClient, PageResult, PageStatus
 from .page_selection import PageSelection, PageSelectionError, parse_page_selection
-from .settings import ModelConfig, SettingsError, resolve_config, save_config
+from .settings import (
+    DEFAULT_PARALLEL,
+    SettingsError,
+    resolve_config,
+    save_config,
+)
 from .pdf_source import PdfSource, PdfSourceError, normalize_image_to_png
 from .report import DocumentOutcome, DocumentStatus, exit_code_for, render_summary
-
-DEFAULT_JOBS = 4
 
 
 def _fail(message: str) -> None:
@@ -56,9 +59,12 @@ def main(argv: list[str] | None = None) -> int:
         "-j",
         "--jobs",
         type=int,
-        default=DEFAULT_JOBS,
+        default=None,
         metavar="N",
-        help="maximum number of pages converted concurrently (default: %(default)s)",
+        help=(
+            "maximum number of pages converted concurrently "
+            f"(default: saved setting, or {DEFAULT_PARALLEL})"
+        ),
     )
     parser.add_argument(
         "--pages",
@@ -110,10 +116,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.jobs < 1:
-        _fail("jobs must be at least 1")
-        return 1
-
     page_selection: PageSelection | None = None
     if args.pages is not None:
         try:
@@ -123,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     try:
-        config = resolve_config(args.model_url, args.model_name)
+        config = resolve_config(args.model_url, args.model_name, args.jobs)
     except SettingsError as exc:
         _fail(str(exc))
         return 1
@@ -173,7 +175,11 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             source.close()
 
-    if args.model_url is not None or args.model_name is not None:
+    if (
+        args.model_url is not None
+        or args.model_name is not None
+        or args.jobs is not None
+    ):
         try:
             save_config(config)
         except SettingsError as exc:
@@ -194,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             config.model_name,
             args.bbox or args.bbox_keep,
             args.bbox_keep,
-            args.jobs,
+            config.parallel,
         )
     finally:
         display.finish_run()

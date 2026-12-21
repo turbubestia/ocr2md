@@ -71,7 +71,7 @@ ocr2md report.pdf
 
 | Option | Description |
 |---|---|
-| `-j, --jobs N` | Maximum number of pages converted concurrently across all documents (default: `4`). |
+| `-j, --jobs N` | Maximum number of pages converted concurrently across all documents (default: saved setting, or `1`). |
 | `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
 | `--bbox` | Use the model's grounding prompt and extract `image` and `chart` regions as PNG figures. Each figure is cropped from the page raster and saved in a subfolder named after the input file's stem (e.g. `report/figure-1.png`); `image` figures link with the model's description as alt text, while `chart` figures link with empty alt text and the model's HTML table is kept. All other grounding labels are stripped, keeping only their content; malformed bounding boxes produce warnings. The mode is recorded in the output's front matter as `grounding: true`. |
 | `--bbox-keep` | Like `--bbox`, but keeps all grounding labels verbatim in the Markdown instead of stripping them. Mutually exclusive with `--bbox`. |
@@ -125,12 +125,14 @@ ocr2md --bbox-keep report.pdf
   stdout (`OCR server: ...` / `OCR model: ...`). Progress is shown on stderr
   (one line per in-flight document). Warnings and failures are collected and
   printed as a single summary at the end of the run.
-- The model URL and name resolve per field: `--model-url` / `--model-name`
-  flags first, then the saved settings in `~/.config/ocr2md/settings.json`,
-  then the built-in defaults. When either flag is supplied, the full resolved
-  configuration is saved to that file (after validation, before conversion),
-  so later flag-less runs reuse it. A malformed or wrong-typed settings file
-  aborts the run; a valid flag overrides a bad stored value for that field.
+- The model URL, model name, and parallelism resolve per field: `--model-url`
+  / `--model-name` / `-j` flags first, then the saved settings in
+  `~/.config/ocr2md/settings.json` (as `model_url`, `model_name`, and
+  `parallel`), then the built-in defaults. When any of these flags is
+  supplied, the full resolved configuration is saved to that file (after
+  validation, before conversion), so later flag-less runs reuse it. A
+  malformed or wrong-typed settings file aborts the run; a valid flag
+  overrides a bad stored value for that field.
 - A failed document does not stop the others. The exit code is `0` when every
   document converted (warnings are not failures) and `1` otherwise.
 - PDF pages that fail to rasterize or return an empty OCR response retain their

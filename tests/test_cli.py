@@ -477,7 +477,7 @@ def test_jobs_below_one_is_rejected(capsys, tmp_path):
     exit_code = run(["-j", "0", source])
 
     assert exit_code != 0
-    assert "jobs must be at least 1" in capsys.readouterr().err
+    assert "-j/--jobs must be at least 1" in capsys.readouterr().err
 
 
 def test_jobs_non_integer_is_usage_error(capsys, tmp_path):
@@ -873,6 +873,7 @@ def test_flags_drive_request_front_matter_banner_and_save(
     assert json.loads(settings_file(tmp_path).read_text(encoding="utf-8")) == {
         "model_url": "http://192.168.1.147:8080",
         "model_name": "LightOnOCR-3-0.8B",
+        "parallel": 1,
     }
 
 
@@ -923,6 +924,7 @@ def test_single_flag_merges_saved_other_field(monkeypatch, tmp_path):
     assert json.loads(settings.read_text(encoding="utf-8")) == {
         "model_url": "http://192.168.1.147:8080",
         "model_name": "Flag-1.0",
+        "parallel": 1,
     }
 
 
@@ -933,6 +935,96 @@ def test_flagless_run_does_not_create_settings_file(monkeypatch, tmp_path):
     assert run([source]) == 0
 
     assert not settings_file(tmp_path).exists()
+
+
+def test_jobs_flag_saves_parallel_setting(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["-j", "2", source]) == 0
+
+    assert json.loads(settings_file(tmp_path).read_text(encoding="utf-8")) == {
+        "model_url": "http://127.0.0.1:8080",
+        "model_name": "LightOnOCR-3-0.8B",
+        "parallel": 2,
+    }
+
+
+def test_saved_parallel_bounds_concurrency_without_flag(monkeypatch, tmp_path):
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    def handler(request):
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        time.sleep(0.05)
+        with lock:
+            state["in_flight"] -= 1
+        return chat_completion("# Page")
+
+    install_mock_server(monkeypatch, handler)
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"parallel": 2}), encoding="utf-8")
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 6)
+
+    assert run([pdf_path]) == 0
+
+    assert state["max_in_flight"] == 2
+
+
+def test_jobs_flag_overrides_saved_parallel(monkeypatch, tmp_path):
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    def handler(request):
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        time.sleep(0.05)
+        with lock:
+            state["in_flight"] -= 1
+        return chat_completion("# Page")
+
+    install_mock_server(monkeypatch, handler)
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"parallel": 1}), encoding="utf-8")
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 6)
+
+    assert run(["-j", "3", pdf_path]) == 0
+
+    assert state["max_in_flight"] == 3
+    assert json.loads(settings.read_text(encoding="utf-8"))["parallel"] == 3
+
+
+def test_wrong_typed_saved_parallel_aborts(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"parallel": "2"}), encoding="utf-8")
+    source = make_png(tmp_path / "scan.png")
+
+    exit_code = run([source])
+
+    assert exit_code != 0
+    assert "parallel" in capsys.readouterr().err
+    assert not (tmp_path / (source.stem + " - ocr.md")).exists()
+
+
+def test_jobs_flag_repairs_wrong_typed_saved_parallel(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    settings = settings_file(tmp_path)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"parallel": "2"}), encoding="utf-8")
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["-j", "2", source]) == 0
+
+    assert json.loads(settings.read_text(encoding="utf-8"))["parallel"] == 2
 
 
 def test_flag_with_missing_file_does_not_save(monkeypatch, tmp_path, capsys):
