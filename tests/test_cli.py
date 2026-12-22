@@ -160,7 +160,7 @@ def test_image_request_carries_only_image_to_fixed_server(monkeypatch, tmp_path)
     captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Title"))
     source = make_png(tmp_path / "scan.png")
 
-    assert run([source]) == 0
+    assert run(["--no-bbox", source]) == 0
 
     request = captured[0]
     assert str(request.url).startswith("http://127.0.0.1:8080")
@@ -966,7 +966,7 @@ def test_request_shape_holds_under_parallel_load(monkeypatch, tmp_path, capsys):
     captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
     make_pdf_corpus(tmp_path, ["doc-a", "doc-b"], pages=2)
 
-    exit_code = run([str(tmp_path / "doc-*.pdf")])
+    exit_code = run(["--no-bbox", str(tmp_path / "doc-*.pdf")])
 
     assert exit_code == 0
     assert len(captured) == 4  # 2 documents x 2 pages
@@ -1319,7 +1319,9 @@ def test_truncated_then_empty_warns_and_notes(monkeypatch, tmp_path, capsys):
     assert "1 document(s): 0 ok, 1 partial, 0 failed; 1 warning(s)" in captured.err
 
 
-# --- --bbox: grounding prompt and figure extraction (B1-B11) -------------------------
+# --- bbox: grounding prompt and figure extraction (B1-B11) -------------------------
+# Grounding is on by default (strip mode); --bbox states it explicitly,
+# --bbox-keep keeps the labels, and --no-bbox disables grounding entirely.
 
 
 def test_bbox_image_extracts_figure_and_rewrites_markdown(monkeypatch, tmp_path, capsys):
@@ -1623,10 +1625,65 @@ def test_bbox_and_bbox_keep_are_mutually_exclusive(tmp_path, capsys):
     assert not (tmp_path / "scan - ocr.md").exists()
 
 
+def test_bbox_flags_are_mutually_exclusive(tmp_path, capsys):
+    source = make_png(tmp_path / "scan.png")
+
+    for flags in (["--bbox", "--no-bbox"], ["--bbox-keep", "--no-bbox"]):
+        with pytest.raises(SystemExit) as exc_info:
+            main([*flags, str(source)])
+
+        assert exc_info.value.code != 0
+        assert "not allowed with argument" in capsys.readouterr().err
+    assert not (tmp_path / "scan - ocr.md").exists()
+
+
+def test_bbox_is_on_by_default(monkeypatch, tmp_path):
+    captured = install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![title](80,70,920,140)\n# Report\n\n"
+            "![image](0,0,500,500)\nA solar-powered factory.\n\nBody text."
+        ),
+    )
+    source = make_png(tmp_path / "scan.png", size=(100, 100))
+
+    assert run([source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "grounding: true" in content
+    assert "![title](80,70,920,140)" not in content  # labels stripped by default
+    assert "# Report" in content
+    assert "![A solar-powered factory.](scan/figure-1.png)" in content
+    assert (tmp_path / "scan" / "figure-1.png").exists()
+    body = request_body(captured[0])
+    assert body["messages"][0]["content"][1] == {"type": "text", "text": "grounding"}
+
+
+def test_no_bbox_disables_grounding(monkeypatch, tmp_path):
+    captured = install_mock_server(
+        monkeypatch,
+        lambda req: chat_completion(
+            "![image](0,0,500,500)\nA solar-powered factory."
+        ),
+    )
+    source = make_png(tmp_path / "scan.png", size=(100, 100))
+
+    assert run(["--no-bbox", source]) == 0
+
+    content = (tmp_path / "scan - ocr.md").read_text(encoding="utf-8")
+    assert "grounding: true" not in content
+    assert "![image](0,0,500,500)\nA solar-powered factory." in content
+    assert not (tmp_path / "scan").exists()
+    body = request_body(captured[0])
+    assert [part["type"] for part in body["messages"][0]["content"]] == [
+        "image_url"
+    ]
+
+
 def test_bbox_is_not_persisted_in_settings(monkeypatch, tmp_path):
     install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
     source = make_png(tmp_path / "scan.png")
 
-    assert run(["--bbox", source]) == 0
+    assert run([source]) == 0
 
     assert not settings_file(tmp_path).exists()

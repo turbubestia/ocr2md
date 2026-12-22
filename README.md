@@ -75,8 +75,9 @@ ocr2md report.pdf
 | `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
 | `-s, --suffix TEXT` | Insert `TEXT` into the output name: `my document.pdf` becomes `my document - TEXT - ocr.md`, and figure folders become `my document - TEXT/` (e.g. `my document - pages 1-3/`). Applies to every file in a pattern. When `--pages` is given without `-s/--suffix` or `--no-suffix`, you are prompted for a suffix on stderr; an empty answer confirms no suffix. |
 | `--no-suffix` | Use the default output name even with `--pages`, skipping the suffix prompt. Mutually exclusive with `-s/--suffix`. |
-| `--bbox` | Use the model's grounding prompt and extract `image` and `chart` regions as PNG figures. Each figure is cropped from the page raster and saved in a subfolder named after the input file's stem (e.g. `report/figure-1.png`); `image` figures link with the model's description as alt text, while `chart` figures link with empty alt text and the model's HTML table is removed. All other grounding labels are stripped, keeping only their content; malformed bounding boxes produce warnings. The mode is recorded in the output's front matter as `grounding: true`. |
-| `--bbox-keep` | Like `--bbox`, but keeps all grounding labels verbatim in the Markdown instead of stripping them. Mutually exclusive with `--bbox`. |
+| `--bbox` | Use the model's grounding prompt and extract `image` and `chart` regions as PNG figures. Each figure is cropped from the page raster and saved in a subfolder named after the input file's stem (e.g. `report/figure-1.png`); `image` figures link with the model's description as alt text, while `chart` figures link with empty alt text and the model's HTML table is removed. All other grounding labels are stripped, keeping only their content; malformed bounding boxes produce warnings. The mode is recorded in the output's front matter as `grounding: true`. This is the default; passing `--bbox` explicitly is a no-op. |
+| `--bbox-keep` | Like `--bbox`, but keeps all grounding labels verbatim in the Markdown instead of stripping them. Mutually exclusive with `--bbox` and `--no-bbox`. |
+| `--no-bbox` | Disable grounding: use the plain OCR prompt and write the response verbatim, without extracting figures or recording `grounding: true`. Mutually exclusive with `--bbox` and `--bbox-keep`. |
 | `--model-url URL` | Base URL of the OCR server (default: saved setting, or `http://127.0.0.1:8080`). |
 | `--model-name NAME` | Model name served by the OCR server (default: saved setting, or `LightOnOCR-3-0.8B`). |
 | `--version` | Print the version and exit. |
@@ -119,10 +120,10 @@ Use a different OCR server and model:
 ocr2md --model-url http://192.168.1.147:8080 --model-name LightOnOCR-3-0.8B report.pdf
 ```
 
-Extract figures with grounding mode:
+Extract figures with grounding mode (the default):
 
 ```powershell
-ocr2md --bbox report.pdf
+ocr2md report.pdf
 # -> report - ocr.md, report/figure-1.png, report/figure-2.png, ...
 ```
 
@@ -130,6 +131,12 @@ Keep the grounding labels in the Markdown as well:
 
 ```powershell
 ocr2md --bbox-keep report.pdf
+```
+
+Disable grounding and write the plain OCR response verbatim:
+
+```powershell
+ocr2md --no-bbox report.pdf
 ```
 
 ## Behavior notes

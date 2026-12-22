@@ -116,16 +116,26 @@ def main(argv: list[str] | None = None) -> int:
         "--bbox",
         action="store_true",
         help=(
-            "use the grounding prompt, extract image regions as PNG figures "
-            "beside the Markdown output, and strip all other grounding labels"
+            "use the grounding prompt, extract image and chart regions as PNG "
+            "figures beside the Markdown output, and strip all other grounding "
+            "labels (default)"
         ),
     )
     bbox_group.add_argument(
         "--bbox-keep",
         action="store_true",
         help=(
-            "use the grounding prompt and extract image regions as PNG "
-            "figures beside the Markdown output, keeping all grounding labels"
+            "use the grounding prompt and extract image and chart regions as "
+            "PNG figures beside the Markdown output, keeping all grounding "
+            "labels"
+        ),
+    )
+    bbox_group.add_argument(
+        "--no-bbox",
+        action="store_true",
+        help=(
+            "disable grounding: use the plain OCR prompt and write the "
+            "response verbatim, without extracting figures"
         ),
     )
     parser.add_argument(
@@ -245,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
             display,
             page_selection,
             config.model_name,
-            args.bbox or args.bbox_keep,
+            not args.no_bbox,
             args.bbox_keep,
             config.parallel,
             suffix,
