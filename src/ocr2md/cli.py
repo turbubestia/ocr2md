@@ -45,6 +45,25 @@ def _fail(message: str) -> None:
     print(f"error: {message}", file=sys.stderr)
 
 
+def _prompt_suffix() -> str | None:
+    """Ask for an output suffix for a ``--pages`` run; ``None`` aborts.
+
+    The prompt goes to stderr so stdout stays clean. An empty answer is a
+    deliberate choice of no suffix. EOF (stdin closed or not a terminal)
+    aborts instead of silently defaulting, so scripted runs must pass
+    ``-s`` or ``--no-suffix`` explicitly.
+    """
+    print("Output suffix (leave empty for none): ", file=sys.stderr, end="", flush=True)
+    line = sys.stdin.readline()
+    if line == "":
+        _fail(
+            "--pages without -s/--suffix requires an interactive suffix "
+            "prompt; pass -s TEXT or --no-suffix to run non-interactively"
+        )
+        return None
+    return line.strip()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ocr2md",
@@ -74,6 +93,23 @@ def main(argv: list[str] | None = None) -> int:
             "convert only the given pages of a single PDF, as a comma-separated "
             "list of page numbers and ranges, e.g. '1,2,3,7-10,15'"
         ),
+    )
+    suffix_group = parser.add_mutually_exclusive_group()
+    suffix_group.add_argument(
+        "-s",
+        "--suffix",
+        metavar="TEXT",
+        default=None,
+        help=(
+            "insert TEXT into the output name, e.g. 'doc - pages 1-3 - ocr.md' "
+            "with figures in 'doc - pages 1-3/'; when --pages is given without "
+            "-s/--suffix or --no-suffix, you are asked for it interactively"
+        ),
+    )
+    suffix_group.add_argument(
+        "--no-suffix",
+        action="store_true",
+        help="use the default output name even with --pages (skip the prompt)",
     )
     bbox_group = parser.add_mutually_exclusive_group()
     bbox_group.add_argument(
@@ -186,6 +222,17 @@ def main(argv: list[str] | None = None) -> int:
             _fail(str(exc))
             return 1
 
+    if args.suffix is not None:
+        suffix = args.suffix
+    elif args.no_suffix:
+        suffix = ""
+    elif page_selection is not None:
+        suffix = _prompt_suffix()
+        if suffix is None:
+            return 1
+    else:
+        suffix = ""
+
     print(f"OCR server: {config.base_url}")
     print(f"OCR model: {config.model_name}")
 
@@ -201,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             args.bbox or args.bbox_keep,
             args.bbox_keep,
             config.parallel,
+            suffix,
         )
     finally:
         display.finish_run()
@@ -237,10 +285,13 @@ def _run(
     bbox: bool,
     keep_labels: bool,
     jobs: int,
+    suffix: str = "",
 ) -> list[DocumentOutcome]:
     plans = [_plan(candidate, page_selection, display) for candidate in candidates]
     assemblers = [
-        _Assembler(plan, display, model_name, page_selection, bbox, keep_labels)
+        _Assembler(
+            plan, display, model_name, page_selection, bbox, keep_labels, suffix
+        )
         for plan in plans
     ]
     positions = [0] * len(plans)
@@ -358,16 +409,20 @@ class _Assembler:
         page_selection: PageSelection | None,
         bbox: bool,
         keep_labels: bool,
+        suffix: str = "",
     ) -> None:
         self._path = plan.path
         self._is_pdf = plan.path.suffix.lower() == PDF_EXTENSION
+        self._suffix = suffix
         self._display = display
         self._warnings: list[str] = []
         self._notes: list[str] = []
         self._processed = 0
         self._output: MarkdownOutput | None = None
         self._extractor = (
-            FigureExtractor(plan.path, keep_labels=keep_labels) if bbox else None
+            FigureExtractor(plan.path, suffix=suffix, keep_labels=keep_labels)
+            if bbox
+            else None
         )
         self._front_matter = render_front_matter(
             plan.path.name,
@@ -458,7 +513,7 @@ class _Assembler:
     def _write(self, page_no: int, text: str, *, processed: bool) -> None:
         if self._output is None:
             self._output = MarkdownOutput(
-                derive_output_path(self._path),
+                derive_output_path(self._path, self._suffix),
                 self._front_matter,
                 pdf_output=self._is_pdf,
             )

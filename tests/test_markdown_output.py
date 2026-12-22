@@ -13,6 +13,14 @@ def test_output_path_derivation():
     assert derive_output_path(Path("a.b.jpeg")) == Path("a.b - ocr.md")
 
 
+def test_output_path_derivation_with_suffix():
+    assert (
+        derive_output_path(Path("dir/my document.pdf"), "pages 1-3")
+        == Path("dir/my document - pages 1-3 - ocr.md")
+    )
+    assert derive_output_path(Path("doc.pdf"), "") == Path("doc - ocr.md")
+
+
 def test_front_matter_is_written_before_first_page(tmp_path):
     from datetime import datetime
 

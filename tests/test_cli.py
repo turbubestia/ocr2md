@@ -59,6 +59,12 @@ def no_retry_sleep(monkeypatch):
     monkeypatch.setattr(OCRClient, "__init__", init_without_sleep)
 
 
+@pytest.fixture(autouse=True)
+def default_suffix_answer(monkeypatch):
+    """Answer the --pages suffix prompt with an empty (no-suffix) answer."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+
+
 def settings_file(tmp_path):
     return tmp_path / "home" / ".config" / "ocr2md" / "settings.json"
 
@@ -480,6 +486,122 @@ def test_pages_missing_file_reports_file_not_found(tmp_path, capsys):
 
     assert exit_code != 0
     assert "file not found" in capsys.readouterr().err
+
+
+# --- -s/--suffix and --no-suffix ---------------------------------------------------
+
+
+def test_suffix_renames_output_and_figure_folder(monkeypatch, tmp_path):
+    install_mock_server(
+        monkeypatch, lambda req: chat_completion("![image](0,0,100,100)\nAlt.")
+    )
+    pdf_path = tmp_path / "my document.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    assert run(["--bbox", "--pages", "2", "-s", "pages 2", pdf_path]) == 0
+
+    content = (tmp_path / "my document - pages 2 - ocr.md").read_text(
+        encoding="utf-8"
+    )
+    assert "pages: 2" in content
+    assert "![Alt.](my%20document%20-%20pages%202/figure-1.png)" in content
+    assert (tmp_path / "my document - pages 2" / "figure-1.png").exists()
+    assert not (tmp_path / "my document - ocr.md").exists()
+    assert not (tmp_path / "my document").exists()
+
+
+def test_suffix_without_pages_renames_output(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+
+    assert run(["--suffix", "v2", source]) == 0
+
+    assert (tmp_path / "scan - v2 - ocr.md").read_text(encoding="utf-8").endswith(
+        "# Doc"
+    )
+    assert not (tmp_path / "scan - ocr.md").exists()
+
+
+def test_suffix_applies_to_every_file_in_pattern(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    make_pdf_corpus(tmp_path, ["doc-a", "doc-b"])
+
+    assert run(["-s", "batch", str(tmp_path / "doc-*.pdf")]) == 0
+
+    for stem in ["doc-a", "doc-b"]:
+        assert (tmp_path / f"{stem} - batch - ocr.md").exists()
+        assert not (tmp_path / f"{stem} - ocr.md").exists()
+
+
+def test_no_suffix_with_pages_uses_default_name(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+
+    assert run(["--pages", "1", "--no-suffix", pdf_path]) == 0
+
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith("# Doc")
+    assert "Output suffix" not in capsys.readouterr().err
+
+
+def test_pages_prompts_for_suffix(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+    monkeypatch.setattr("sys.stdin", io.StringIO("pages 1-2\n"))
+
+    assert run(["--pages", "1-2", pdf_path]) == 0
+
+    assert (tmp_path / "doc - pages 1-2 - ocr.md").read_text(
+        encoding="utf-8"
+    ).endswith("# Doc")
+    assert not (tmp_path / "doc - ocr.md").exists()
+    assert "Output suffix" in capsys.readouterr().err
+
+
+def test_pages_prompt_empty_answer_uses_default_name(monkeypatch, tmp_path):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+
+    assert run(["--pages", "1", pdf_path]) == 0
+
+    assert (tmp_path / "doc - ocr.md").read_text(encoding="utf-8").endswith("# Doc")
+
+
+def test_pages_prompt_eof_aborts_without_conversion(monkeypatch, tmp_path, capsys):
+    captured = install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    pdf_path = tmp_path / "doc.pdf"
+    make_pdf(pdf_path, [(612, 792)] * 3)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    exit_code = run(["--pages", "1", pdf_path])
+
+    assert exit_code != 0
+    assert "--no-suffix" in capsys.readouterr().err
+    assert captured == []
+    assert not (tmp_path / "doc - ocr.md").exists()
+
+
+def test_suffix_and_no_suffix_are_mutually_exclusive(tmp_path, capsys):
+    source = make_png(tmp_path / "scan.png")
+
+    with pytest.raises(SystemExit) as exc_info:
+        run(["-s", "v2", "--no-suffix", source])
+
+    assert exc_info.value.code != 0
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_suffix_without_pages_does_not_prompt(monkeypatch, tmp_path, capsys):
+    install_mock_server(monkeypatch, lambda req: chat_completion("# Doc"))
+    source = make_png(tmp_path / "scan.png")
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    assert run(["-s", "v2", source]) == 0
+
+    assert "Output suffix" not in capsys.readouterr().err
 
 
 # --- M1/M2: -j flag and pattern mode --------------------------------------------------

@@ -73,6 +73,8 @@ ocr2md report.pdf
 |---|---|
 | `-j, --jobs N` | Maximum number of pages converted concurrently across all documents (default: saved setting, or `1`). |
 | `--pages SPEC` | Convert only the given pages of a **single** PDF. `SPEC` is a comma-separated list of page numbers and ranges, like print dialogs: `1,2,3,7-10,15`. Pages are converted in document order, duplicates are ignored, and the selection is recorded in the output's front matter. Rejected for images and for patterns matching more than one file. |
+| `-s, --suffix TEXT` | Insert `TEXT` into the output name: `my document.pdf` becomes `my document - TEXT - ocr.md`, and figure folders become `my document - TEXT/` (e.g. `my document - pages 1-3/`). Applies to every file in a pattern. When `--pages` is given without `-s/--suffix` or `--no-suffix`, you are prompted for a suffix on stderr; an empty answer confirms no suffix. |
+| `--no-suffix` | Use the default output name even with `--pages`, skipping the suffix prompt. Mutually exclusive with `-s/--suffix`. |
 | `--bbox` | Use the model's grounding prompt and extract `image` and `chart` regions as PNG figures. Each figure is cropped from the page raster and saved in a subfolder named after the input file's stem (e.g. `report/figure-1.png`); `image` figures link with the model's description as alt text, while `chart` figures link with empty alt text and the model's HTML table is removed. All other grounding labels are stripped, keeping only their content; malformed bounding boxes produce warnings. The mode is recorded in the output's front matter as `grounding: true`. |
 | `--bbox-keep` | Like `--bbox`, but keeps all grounding labels verbatim in the Markdown instead of stripping them. Mutually exclusive with `--bbox`. |
 | `--model-url URL` | Base URL of the OCR server (default: saved setting, or `http://127.0.0.1:8080`). |
@@ -93,6 +95,17 @@ Convert only pages 1, 2, 3, 7–10, and 15 of a PDF:
 ```powershell
 ocr2md --pages '1,2,3,7-10,15' my-document.pdf
 ```
+
+Give a page-range extraction its own output name so it does not overwrite
+other ranges:
+
+```powershell
+ocr2md --pages '1-3' -s 'pages 1-3' my-document.pdf
+# -> my-document - pages 1-3 - ocr.md
+```
+
+Pass `--no-suffix` to skip the interactive suffix prompt and use the
+default name.
 
 Convert every PDF in a directory with two concurrent page conversions:
 
@@ -149,6 +162,9 @@ ocr2md --bbox-keep report.pdf
 - `--pages` is validated before any conversion: malformed specs, selections
   for images or multi-file patterns, and pages beyond the document's page
   count all abort the run without creating or modifying any output file.
+- A `--pages` run without `-s/--suffix` or `--no-suffix` prompts for a
+  suffix before converting; if stdin is closed (non-interactive), the run
+  aborts instead of silently using the default name.
 
 ## Development
 

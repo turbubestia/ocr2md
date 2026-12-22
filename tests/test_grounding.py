@@ -38,6 +38,35 @@ def test_extracts_image_and_rewrites_with_description(tmp_path):
     assert figure.size == (380, 260)
 
 
+def test_suffix_renames_figure_folder(tmp_path):
+    extractor = FigureExtractor(tmp_path / "my document.pdf", suffix="pages 1-3")
+
+    result = extractor.process_page(
+        "![image](80,285,460,545)\nA solar-powered factory.", make_raster()
+    )
+
+    assert result.text == (
+        "![A solar-powered factory.](my%20document%20-%20pages%201-3/figure-1.png)"
+    )
+    assert load(tmp_path / "my document - pages 1-3" / "figure-1.png").size == (380, 260)
+    assert not (tmp_path / "my document").exists()
+
+
+def test_link_destination_escapes_spaces_and_parentheses(tmp_path):
+    extractor = FigureExtractor(tmp_path / "my (draft) doc.pdf", suffix="v 2")
+
+    result = extractor.process_page(
+        "![chart](0,0,100,100)\n![image](0,0,100,100)\nAlt.", make_raster()
+    )
+
+    escaped = r"my%20\(draft\)%20doc%20-%20v%202"
+    assert result.text == (
+        f"![]({escaped}/figure-1.png)\n![Alt.]({escaped}/figure-2.png)"
+    )
+    assert (tmp_path / "my (draft) doc - v 2" / "figure-1.png").exists()
+    assert (tmp_path / "my (draft) doc - v 2" / "figure-2.png").exists()
+
+
 def test_coordinate_mapping_uses_floor_and_ceil(tmp_path):
     extractor = FigureExtractor(tmp_path / "doc.pdf")
 

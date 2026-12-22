@@ -40,9 +40,14 @@ PDF_PAGE_BREAK_STYLE = """<style>
 """
 
 
-def derive_output_path(input_path: Path) -> Path:
-    """Same folder, same base name, `` - ocr.md`` suffix (R3)."""
-    return input_path.with_name(input_path.stem + OUTPUT_SUFFIX)
+def derive_output_path(input_path: Path, suffix: str = "") -> Path:
+    """Same folder, same base name, `` - ocr.md`` suffix (R3).
+
+    A non-empty ``suffix`` is inserted between the base name and the
+    `` - ocr.md`` marker, e.g. ``doc - pages 1-3 - ocr.md``.
+    """
+    base = input_path.stem + (f" - {suffix}" if suffix else "")
+    return input_path.with_name(base + OUTPUT_SUFFIX)
 
 
 def render_front_matter(

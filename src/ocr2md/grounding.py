@@ -59,8 +59,12 @@ class FigureExtractor:
     numbering may contain gaps.
     """
 
-    def __init__(self, input_path: Path, *, keep_labels: bool = False) -> None:
-        self._folder = input_path.with_name(input_path.stem)
+    def __init__(
+        self, input_path: Path, *, suffix: str = "", keep_labels: bool = False
+    ) -> None:
+        folder_name = input_path.stem + (f" - {suffix}" if suffix else "")
+        self._folder = input_path.with_name(folder_name)
+        self._link_prefix = _escape_link_destination(folder_name) + "/"
         self._keep_labels = keep_labels
         self._next_number = 1
 
@@ -117,7 +121,7 @@ class FigureExtractor:
                 index += 1
                 continue
             if placeholder.label == "chart":
-                output.append(f"![]({self._folder.name}/figure-{number}.png)")
+                output.append(f"![]({self._link_prefix}figure-{number}.png)")
                 if self._keep_labels:
                     if placeholder.remainder.strip():
                         output.append(placeholder.remainder.strip())
@@ -126,7 +130,7 @@ class FigureExtractor:
                     index = _drop_chart_table(lines, index, placeholder.remainder, output)
             else:
                 alt, consumed = _take_alt_text(lines, index, placeholder.remainder)
-                output.append(f"![{alt}]({self._folder.name}/figure-{number}.png)")
+                output.append(f"![{alt}]({self._link_prefix}figure-{number}.png)")
                 index += 2 if consumed else 1
         return GroundingResult(text="\n".join(output), warnings=tuple(warnings))
 
@@ -143,6 +147,18 @@ class FigureExtractor:
             image.crop((left, top, right, bottom)).save(
                 self._folder / f"figure-{number}.png", format="PNG"
             )
+
+
+def _escape_link_destination(name: str) -> str:
+    """Escape a folder name for use inside a Markdown link destination.
+
+    Backslashes and parentheses are backslash-escaped, and spaces are
+    percent-encoded as ``%20``: a raw space terminates the destination in
+    most renderers, so ``my document - pages 1-3`` must be written as
+    ``my%20document%20-%20pages%201-3`` for the link to resolve.
+    """
+    escaped = name.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return escaped.replace(" ", "%20")
 
 
 def _parse_placeholder(line: str) -> _Placeholder | None:
